@@ -66,9 +66,15 @@ func WithUserAgent(ua string) Option {
 // NewClient creates a new instance of the Regfish API client.
 func NewClient(apiKey string, opts ...Option) *Client {
 	c := &Client{
-		BaseURL:   DefaultBaseURL,
-		APIKey:    apiKey,
-		Client:    &http.Client{Timeout: 30 * time.Second},
+		BaseURL: DefaultBaseURL,
+		APIKey:  apiKey,
+		// The v0 client had no timeout at all, which lets a stalled connection
+		// hang forever. 60s rather than the usual 30s because several
+		// operations fan out to upstream providers — listing certificates
+		// queries the CA once per certificate, and the authinfo and DNSSEC
+		// endpoints wait on registry round trips. Use WithHTTPClient for full
+		// control.
+		Client:    &http.Client{Timeout: 60 * time.Second},
 		userAgent: DefaultUserAgent,
 	}
 	for _, opt := range opts {
@@ -102,13 +108,8 @@ func (e *APIError) Error() string {
 	if e.Code != 0 {
 		fmt.Fprintf(&b, " (code %d)", e.Code)
 	}
-	switch {
-	case e.Detail != "" && e.Message != "":
-		fmt.Fprintf(&b, ": %s: %s", e.Message, e.Detail)
-	case e.Detail != "":
-		fmt.Fprintf(&b, ": %s", e.Detail)
-	case e.Message != "":
-		fmt.Fprintf(&b, ": %s", e.Message)
+	if reason := e.Reason(); reason != "" {
+		fmt.Fprintf(&b, ": %s", reason)
 	}
 	return b.String()
 }
@@ -183,17 +184,31 @@ func StatusCode(err error) int {
 }
 
 // IsNotFound reports whether err is an *APIError with HTTP status 404.
+//
+// The API renders a reference to another customer's domain, record or zone as
+// not-found rather than forbidden, deliberately, so that it cannot be used to
+// probe for the existence of other tenants' objects. A 404 therefore means
+// "not found, or not reachable with this key" — never assert from it that the
+// object does not exist.
 func IsNotFound(err error) bool { return StatusCode(err) == http.StatusNotFound }
 
-// IsUnauthorized reports whether err is an *APIError with HTTP status 401.
+// IsUnauthorized reports whether err is an *APIError with HTTP status 401. The
+// API answers 401 for an absent, malformed, unknown or deactivated key alike,
+// and does not distinguish the four.
 func IsUnauthorized(err error) bool { return StatusCode(err) == http.StatusUnauthorized }
 
-// IsForbidden reports whether err is an *APIError with HTTP status 403. The
-// API answers 403 when an API key lacks the permission required for the
-// operation, or when the Domain-Guardian blocked the change.
+// IsForbidden reports whether err is an *APIError with HTTP status 403.
+//
+// It is a transport-level predicate. Prefer IsPermissionDenied, which is true
+// for the authorization denials specifically, and IsDomainGuardianBlocked,
+// which also catches the guardian block the API serves as HTTP 500.
 func IsForbidden(err error) bool { return StatusCode(err) == http.StatusForbidden }
 
 // IsRateLimited reports whether err is an *APIError with HTTP status 429.
+//
+// The API sends no Retry-After header. The nameserver and auth-code budgets
+// reset on the UTC calendar day, the ACME limiter over a 60 second window; the
+// Code field tells them apart.
 func IsRateLimited(err error) bool { return StatusCode(err) == http.StatusTooManyRequests }
 
 // envelope is the response envelope every JSON endpoint of the API wraps its
