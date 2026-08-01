@@ -1,57 +1,340 @@
 package regfishapi
 
 import (
-	"log"
-	"os"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"testing"
 
-	"github.com/joho/godotenv"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
+// newTestServer spins up a stub API and returns a client pointed at it. The
+// handler receives every request so tests can assert on method, path and body.
+func newTestServer(t *testing.T, handler http.HandlerFunc) *Client {
+	t.Helper()
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+	return NewClient("test-key", WithBaseURL(srv.URL))
+}
+
 func TestNewClient(t *testing.T) {
-	err := godotenv.Load(os.ExpandEnv(".env"))
-	if err != nil {
-		log.Fatalf("Error getting env %v\n", err)
-	}
+	client := NewClient("secret")
+	require.NotNil(t, client)
+	assert.Equal(t, DefaultBaseURL, client.BaseURL)
+	assert.Equal(t, "secret", client.APIKey)
+	require.NotNil(t, client.Client)
+	assert.NotZero(t, client.Client.Timeout, "default client must not block forever")
 
-	apiToken := os.Getenv("RF_API_KEY")
-	client := NewClient(apiToken)
-	assert.NotNil(t, client)
-	assert.Equal(t, "https://api.regfish.de", client.BaseURL)
+	custom := NewClient("secret", WithBaseURL("https://api.regfish.com/"), WithUserAgent("acme/1.0"))
+	assert.Equal(t, "https://api.regfish.com", custom.BaseURL)
+	assert.Equal(t, "acme/1.0", custom.userAgent)
+}
 
-	t.Run("Testing DNS records", func(t *testing.T) {
-		t.Run("Create a new record", func(t *testing.T) {
-			// Create a new record
-			record := Record{
-				Name: "go-client-test1.example.com.",
-				Type: "A",
-				Data: "10.2.3.4",
-				TTL:  60,
-			}
-			_, err := client.CreateRecord(record)
-			assert.Nil(t, err)
-		})
-
-		RecordID := 0
-		t.Run("Update an existing record", func(t *testing.T) {
-			// Update an existing record
-			record := Record{
-				ID:   1,
-				Name: "go-client-test1.example.com.",
-				Type: "A",
-				Data: "10.2.3.5",
-				TTL:  61,
-			}
-			res, err := client.UpdateRecord(record)
-			RecordID = res.ID
-			assert.Nil(t, err)
-		})
-
-		t.Run("Delete an existing record", func(t *testing.T) {
-			// Delete an existing record
-			err := client.DeleteRecord(RecordID)
-			assert.Nil(t, err)
-		})
+func TestRequestSendsAuthAndUserAgent(t *testing.T) {
+	var gotKey, gotUA, gotAccept, gotContentType string
+	client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		gotKey = r.Header.Get("x-api-key")
+		gotUA = r.Header.Get("User-Agent")
+		gotAccept = r.Header.Get("Accept")
+		gotContentType = r.Header.Get("Content-Type")
+		_, _ = io.WriteString(w, `{"success":true,"code":0,"response":{}}`)
 	})
+
+	_, err := client.GetRecordByRRID(context.Background(), 1)
+	require.NoError(t, err)
+	assert.Equal(t, "test-key", gotKey)
+	assert.Equal(t, DefaultUserAgent, gotUA)
+	assert.Equal(t, "application/json", gotAccept)
+	assert.Empty(t, gotContentType, "GET requests must not announce a JSON body")
+}
+
+func TestGetRecordByRRID(t *testing.T) {
+	client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodGet, r.Method)
+		assert.Equal(t, "/dns/rr/4711", r.URL.Path)
+		_, _ = io.WriteString(w, `{"success":true,"code":0,"response":{
+			"id":4711,"name":"www.example.com.","type":"A","data":"10.2.3.4","ttl":600,
+			"auto":false,"active":true,"ts_created":1700000000,"ts_updated":1700000001}}`)
+	})
+
+	rec, err := client.GetRecordByRRID(context.Background(), 4711)
+	require.NoError(t, err)
+	assert.Equal(t, 4711, rec.ID)
+	assert.Equal(t, "www.example.com.", rec.Name)
+	assert.Equal(t, RecordTypeA, rec.Type)
+	assert.Equal(t, 600, rec.TTL)
+	assert.True(t, rec.Active)
+	assert.Equal(t, int64(1700000001), rec.TSUpdated)
+}
+
+func TestAddRecordOmitsReadOnlyFields(t *testing.T) {
+	var payload map[string]any
+	client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodPost, r.Method)
+		assert.Equal(t, "/dns/rr", r.URL.Path)
+		assert.Equal(t, "application/json", r.Header.Get("Content-Type"))
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&payload))
+		_, _ = io.WriteString(w, `{"success":true,"code":0,"response":{"id":1,"name":"mail.example.com.","type":"MX","data":"mx.example.com.","priority":10}}`)
+	})
+
+	priority := 10
+	rec, err := client.AddRecord(context.Background(), Record{
+		Name:     "mail.example.com.",
+		Type:     RecordTypeMX,
+		Data:     "mx.example.com.",
+		Priority: &priority,
+		// Read-only fields a caller might carry over from a previous response.
+		ID:        99,
+		Auto:      true,
+		TSCreated: 1700000000,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 1, rec.ID)
+
+	assert.NotContains(t, payload, "id", "the write payload must not carry an rrid")
+	assert.NotContains(t, payload, "auto")
+	assert.NotContains(t, payload, "ts_created")
+	assert.Equal(t, float64(10), payload["priority"])
+	assert.NotContains(t, payload, "ttl", "an unset TTL must be omitted, not sent as 0")
+}
+
+func TestListRecordsByDomainEscapesPath(t *testing.T) {
+	var gotPath string
+	client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.EscapedPath()
+		_, _ = io.WriteString(w, `{"success":true,"code":0,"response":[{"id":1,"name":"@","type":"A","data":"10.0.0.1"}]}`)
+	})
+
+	records, err := client.ListRecordsByDomain(context.Background(), "../../etc/passwd")
+	require.NoError(t, err)
+	require.Len(t, records, 1)
+	assert.Equal(t, "/dns/..%2F..%2Fetc%2Fpasswd/rr", gotPath, "path segments must be escaped")
+}
+
+func TestAPIErrorCarriesEnvelope(t *testing.T) {
+	client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusExpectationFailed)
+		_, _ = io.WriteString(w, `{"success":false,"code":15003,"error":"Record already exists (please use the UI to manage RR load balancers)"}`)
+	})
+
+	_, err := client.AddRecord(context.Background(), Record{Name: "www.example.com.", Type: RecordTypeA, Data: "10.0.0.1"})
+	require.Error(t, err)
+
+	var apiErr *APIError
+	require.ErrorAs(t, err, &apiErr)
+	assert.Equal(t, http.StatusExpectationFailed, apiErr.StatusCode)
+	assert.Equal(t, CodeResourceRecordAlreadyExists, apiErr.Code)
+	assert.Contains(t, apiErr.Detail, "Record already exists")
+	assert.Contains(t, err.Error(), "15003")
+
+	assert.Equal(t, CodeResourceRecordAlreadyExists, ErrorCode(err))
+	assert.Equal(t, http.StatusExpectationFailed, StatusCode(err))
+	assert.False(t, IsNotFound(err))
+}
+
+func TestAPIErrorHelpers(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		check  func(error) bool
+	}{
+		{http.StatusNotFound, IsNotFound},
+		{http.StatusUnauthorized, IsUnauthorized},
+		{http.StatusForbidden, IsForbidden},
+		{http.StatusTooManyRequests, IsRateLimited},
+	} {
+		client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(tc.status)
+			_, _ = io.WriteString(w, `{"success":false,"message":"nope"}`)
+		})
+		_, err := client.GetRecordByRRID(context.Background(), 1)
+		require.Error(t, err)
+		assert.True(t, tc.check(err), "helper must match status %d", tc.status)
+	}
+}
+
+func TestNonJSONErrorBodyIsPreserved(t *testing.T) {
+	client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = io.WriteString(w, "<html>gateway down</html>")
+	})
+
+	_, err := client.ListDNSZones(context.Background())
+	var apiErr *APIError
+	require.ErrorAs(t, err, &apiErr)
+	assert.Equal(t, http.StatusBadGateway, apiErr.StatusCode)
+	assert.Contains(t, string(apiErr.Body), "gateway down")
+}
+
+func TestDeleteRecordByRRID(t *testing.T) {
+	client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodDelete, r.Method)
+		assert.Equal(t, "/dns/rr/7", r.URL.Path)
+		body, _ := io.ReadAll(r.Body)
+		assert.Empty(t, body, "DELETE must not send a body")
+		_, _ = io.WriteString(w, `{"success":true,"code":0,"error":"Record successfully deleted"}`)
+	})
+
+	// The API reports the deletion in the "error" field on success — that must
+	// not be mistaken for a failure.
+	require.NoError(t, client.DeleteRecordByRRID(context.Background(), 7))
+}
+
+func TestListDomainsQuery(t *testing.T) {
+	var gotQuery string
+	client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		gotQuery = r.URL.RawQuery
+		_, _ = io.WriteString(w, `{"success":true,"code":0,"response":{"domains":[{"domain":"example.com"}],"total_items":1,"total_pages":1,"page":1,"page_size":25}}`)
+	})
+
+	list, err := client.ListDomains(context.Background(), &ListDomainsOptions{
+		Search:    "example",
+		Filters:   []string{DomainFilterCancelled, DomainFilterDNSSECInactive},
+		SortBy:    DomainSortByExpiresAt,
+		SortOrder: SortDesc,
+		Page:      1,
+		PageSize:  25,
+	})
+	require.NoError(t, err)
+	require.Len(t, list.Domains, 1)
+	assert.Equal(t, "example.com", list.Domains[0].Domain)
+
+	q, err := url.ParseQuery(gotQuery)
+	require.NoError(t, err)
+	assert.Equal(t, "example", q.Get("search"))
+	assert.Equal(t, "cancelled,dnssec-inactive", q.Get("filter"))
+	assert.Equal(t, "expires_at", q.Get("sortBy"))
+	assert.Equal(t, "desc", q.Get("sortOrder"))
+	assert.Equal(t, "25", q.Get("pageSize"))
+}
+
+func TestListDomainsNilOptions(t *testing.T) {
+	client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		assert.Empty(t, r.URL.RawQuery)
+		_, _ = io.WriteString(w, `{"success":true,"code":0,"response":{"domains":[]}}`)
+	})
+	_, err := client.ListDomains(context.Background(), nil)
+	require.NoError(t, err)
+}
+
+func TestPutNameserversSendsExplicitNull(t *testing.T) {
+	var raw map[string]json.RawMessage
+	client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodPut, r.Method)
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&raw))
+		_, _ = io.WriteString(w, `{"success":true,"code":0,"response":{"domain":"example.com","mode":"standard","current":["ns1.regfish.de"],"vanity_set_id":null,"vanity_sets":[]}}`)
+	})
+
+	ns, err := client.PutNameserversByDomain(context.Background(), "example.com", nil)
+	require.NoError(t, err)
+	assert.Equal(t, NameserverModeStandard, ns.Mode)
+	assert.Nil(t, ns.VanitySetID)
+	assert.Equal(t, "null", string(raw["vanity_set_id"]), "reverting to standard NS requires an explicit null")
+}
+
+func TestGetDNSZoneByDomainFlattensSummary(t *testing.T) {
+	client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/dns/zones/example.com", r.URL.Path)
+		_, _ = io.WriteString(w, `{"success":true,"code":0,"response":{
+			"domain":"example.com","origin":"example.com.","active":true,"signed":true,
+			"using_regfish_nameservers":true,"delegation_nameservers":[{"host":"ns1.regfish.de.","ipv4":null}],
+			"soa":{"primary_nameserver":"ns1.regfish.de.","mailbox":"hostmaster.regfish.de.","serial":2026080101,
+			"refresh":10800,"retry":3600,"expire":604800,"minimum":3600,"ttl":3600},
+			"record_count":2,"dnssec_state":"active",
+			"counts":{"records_total":2,"records_active":2,"records_auto":1,"records_manual":1,"by_type":{"A":1,"NS":1}},
+			"dnssec":{"configured":true,"dnssec_state":"active","mode":"regfish"},
+			"records":[{"id":1,"name":"@","type":"A","data":"10.0.0.1","ttl":600,"auto":false,"active":true,"ts_created":1,"ts_updated":2}]}}`)
+	})
+
+	zone, err := client.GetDNSZoneByDomain(context.Background(), "example.com")
+	require.NoError(t, err)
+	assert.Equal(t, "example.com", zone.Domain)
+	assert.Equal(t, int64(2026080101), zone.SOA.Serial)
+	assert.Equal(t, DNSSECDisplayActive, zone.DNSSECState)
+	assert.Equal(t, DNSSECModeRegfish, zone.DNSSEC.Mode)
+	assert.Equal(t, 1, zone.Counts.ByType["A"])
+	require.Len(t, zone.Records, 1)
+	assert.Equal(t, "@", zone.Records[0].Name)
+}
+
+func TestExportZoneReturnsRawBody(t *testing.T) {
+	client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/dns/zones/example.com/export", r.URL.Path)
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = io.WriteString(w, "$ORIGIN example.com.\n")
+	})
+
+	body, err := client.ExportDNSZoneBindByDomain(context.Background(), "example.com")
+	require.NoError(t, err)
+	assert.Contains(t, string(body), "$ORIGIN example.com.")
+}
+
+func TestDownloadCertificateMetadata(t *testing.T) {
+	client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/tls/certificate/7K9QW3M2ZT8HJ/download/pem", r.URL.Path)
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("Content-Disposition", `attachment; filename="example.com.pem"`)
+		_, _ = io.WriteString(w, "-----BEGIN CERTIFICATE-----\n")
+	})
+
+	dl, err := client.DownloadCertificate(context.Background(), "7K9QW3M2ZT8HJ", TLSDownloadFormatPEM)
+	require.NoError(t, err)
+	assert.Equal(t, "example.com.pem", dl.Filename)
+	assert.Equal(t, "text/plain", dl.ContentType)
+	assert.Contains(t, string(dl.Body), "BEGIN CERTIFICATE")
+}
+
+func TestOptionalTLSBodyIsOmitted(t *testing.T) {
+	var hadBody bool
+	client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		hadBody = len(body) > 0
+		_, _ = io.WriteString(w, `{"success":true,"code":0,"response":{"id":"7K9QW3M2ZT8HJ","status":"cancelled"}}`)
+	})
+
+	cert, err := client.CancelCertificate(context.Background(), "7K9QW3M2ZT8HJ", nil)
+	require.NoError(t, err)
+	assert.Equal(t, TLSStatusCancelled, cert.Status)
+	assert.False(t, hadBody, "a nil request must not serialize to JSON null")
+}
+
+func TestTokenInfoPermissions(t *testing.T) {
+	client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/meta/token", r.URL.Path)
+		_, _ = io.WriteString(w, `{"success":true,"code":0,"response":{"key_id":"abc","token_l4":"7f2a","permissions":["dns:read"],"scope":null,"customer_id":42}}`)
+	})
+
+	info, err := client.GetTokenInfo(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, 42, info.CustomerID)
+	assert.True(t, info.HasPermission(PermissionDNSRead))
+	assert.False(t, info.HasPermission(PermissionDNSWrite))
+
+	legacy := TokenInfo{Permissions: nil}
+	assert.True(t, legacy.HasPermission(PermissionTLSWrite), "legacy keys have full access")
+}
+
+func TestContextCancellation(t *testing.T) {
+	client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := client.ListDNSZones(ctx)
+	assert.ErrorIs(t, err, context.Canceled)
+}
+
+func TestSuccessFalseOnHTTP200IsAnError(t *testing.T) {
+	client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"success":false,"code":1,"error":"Blocked by Domain Guardian"}`)
+	})
+
+	_, err := client.GetRecordByRRID(context.Background(), 1)
+	require.Error(t, err)
+	assert.Equal(t, CodeFailed, ErrorCode(err))
 }
