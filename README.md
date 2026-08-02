@@ -1,6 +1,8 @@
 # regfish DNS & TLS API Go Client
 
+[![CI](https://github.com/regfish/regfish-dnsapi-go/actions/workflows/ci.yml/badge.svg)](https://github.com/regfish/regfish-dnsapi-go/actions/workflows/ci.yml)
 [![Go Reference](https://pkg.go.dev/badge/github.com/regfish/regfish-dnsapi-go.svg)](https://pkg.go.dev/github.com/regfish/regfish-dnsapi-go)
+[![Go Report Card](https://goreportcard.com/badge/github.com/regfish/regfish-dnsapi-go)](https://goreportcard.com/report/github.com/regfish/regfish-dnsapi-go)
 
 Go client for the regfish API v1 — domains, DNS records and zones, DNSSEC,
 web hosting and TLS certificates.
@@ -44,6 +46,21 @@ func main() {
 
 The API key is created in the regfish dash under **Account → Security → API
 keys** and is sent as the `x-api-key` header.
+
+### Examples
+
+Runnable programs live in [`examples/`](examples):
+
+| Example | Shows |
+| --- | --- |
+| [`create-record`](examples/create-record) | create, read and delete a record; branching on the error code |
+| [`permission-check`](examples/permission-check) | inspecting the key and failing a deploy on an under-scoped one |
+| [`zone-export`](examples/zone-export) | zone summary and BIND export |
+| [`resilient-writer`](examples/resilient-writer) | a retry loop that does not hammer a permanent refusal |
+
+```bash
+RF_API_KEY=... RF_TEST_DOMAIN=example.com go run ./examples/permission-check
+```
 
 ### Configuration
 
