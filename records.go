@@ -11,6 +11,8 @@ const (
 	RecordTypeALIAS = "ALIAS"
 	RecordTypeTXT   = "TXT"
 	RecordTypeMX    = "MX"
+	RecordTypeSRV   = "SRV"
+	RecordTypeTLSA  = "TLSA"
 )
 
 // Record represents a DNS record with common fields.
@@ -20,8 +22,12 @@ const (
 // other names fully qualified.
 //
 // Priority is required for MX records; Flags and Tag are required for CAA
-// records. The fields below the write set (Auto, Active, TSCreated,
-// TSUpdated) are read-only and ignored when a Record is sent to the API.
+// records. SRV records require Priority, Weight and Port, with Data holding
+// the target host. TLSA records require Usage, Selector and MatchingType, with
+// Data holding the certificate association data as hexadecimal digits. Targets
+// in Data (MX, SRV, CNAME, ALIAS) must be fully qualified and end with a period.
+// The fields below the write set (Auto, Active, TSCreated, TSUpdated) are
+// read-only and ignored when a Record is sent to the API.
 type Record struct {
 	ID         int     `json:"id"`
 	Name       string  `json:"name"`
@@ -32,6 +38,15 @@ type Record struct {
 	Annotation *string `json:"annotation,omitempty"`
 	Tag        *string `json:"tag,omitempty"`
 	Flags      *int    `json:"flags,omitempty"`
+
+	// Weight and Port belong to SRV records.
+	Weight *int `json:"weight,omitempty"`
+	Port   *int `json:"port,omitempty"`
+
+	// Usage, Selector and MatchingType belong to TLSA records.
+	Usage        *int `json:"usage,omitempty"`
+	Selector     *int `json:"selector,omitempty"`
+	MatchingType *int `json:"matching_type,omitempty"`
 
 	// Auto reports whether the record is managed automatically by regfish.
 	// Read-only.
@@ -56,18 +71,32 @@ type recordPayload struct {
 	Annotation *string `json:"annotation,omitempty"`
 	Tag        *string `json:"tag,omitempty"`
 	Flags      *int    `json:"flags,omitempty"`
+
+	// Weight and Port belong to SRV records.
+	Weight *int `json:"weight,omitempty"`
+	Port   *int `json:"port,omitempty"`
+
+	// Usage, Selector and MatchingType belong to TLSA records.
+	Usage        *int `json:"usage,omitempty"`
+	Selector     *int `json:"selector,omitempty"`
+	MatchingType *int `json:"matching_type,omitempty"`
 }
 
 func (r Record) payload() recordPayload {
 	return recordPayload{
-		Name:       r.Name,
-		Type:       r.Type,
-		Data:       r.Data,
-		TTL:        r.TTL,
-		Priority:   r.Priority,
-		Annotation: r.Annotation,
-		Tag:        r.Tag,
-		Flags:      r.Flags,
+		Name:         r.Name,
+		Type:         r.Type,
+		Data:         r.Data,
+		TTL:          r.TTL,
+		Priority:     r.Priority,
+		Annotation:   r.Annotation,
+		Tag:          r.Tag,
+		Flags:        r.Flags,
+		Weight:       r.Weight,
+		Port:         r.Port,
+		Usage:        r.Usage,
+		Selector:     r.Selector,
+		MatchingType: r.MatchingType,
 	}
 }
 
