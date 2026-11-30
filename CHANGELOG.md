@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-11-30
+
+### Added
+
+- `Record` carries the fields of SRV records (`Weight`, `Port`) and TLSA
+  records (`Usage`, `Selector`, `MatchingType`), with the constants
+  `RecordTypeSRV` and `RecordTypeTLSA`. Both types could be read before, but
+  their type-specific fields were dropped from responses and could not be sent,
+  so neither type could be created or updated through this client.
+
 ## [0.2.0] - 2026-08-02
 
 Covers the full v1 API and reworks the transport. The client previously
@@ -78,5 +88,6 @@ Still working, now delegating to the context-aware methods:
 
 Initial published client: resource-record create, read, update and delete.
 
+[0.3.0]: https://github.com/regfish/regfish-dnsapi-go/releases/tag/v0.3.0
 [0.2.0]: https://github.com/regfish/regfish-dnsapi-go/releases/tag/v0.2.0
 [0.1.1]: https://github.com/regfish/regfish-dnsapi-go/releases/tag/v0.1.1

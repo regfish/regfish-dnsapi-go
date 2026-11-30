@@ -103,6 +103,64 @@ func TestAddRecordOmitsReadOnlyFields(t *testing.T) {
 	assert.NotContains(t, payload, "ttl", "an unset TTL must be omitted, not sent as 0")
 }
 
+func TestAddRecordSendsSRVFields(t *testing.T) {
+	var payload map[string]any
+	client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&payload))
+		_, _ = io.WriteString(w, `{"success":true,"code":0,"response":{"id":7,"name":"_imaps._tcp.example.com.","type":"SRV","priority":0,"weight":0,"port":993,"data":"mail.example.com.","ttl":600}}`)
+	})
+
+	// Zero is a valid priority and weight, so both must reach the API rather
+	// than being dropped as empty values.
+	priority, weight, port := 0, 0, 993
+	rec, err := client.AddRecord(context.Background(), Record{
+		Name:     "_imaps._tcp.example.com.",
+		Type:     RecordTypeSRV,
+		Data:     "mail.example.com.",
+		Priority: &priority,
+		Weight:   &weight,
+		Port:     &port,
+	})
+	require.NoError(t, err)
+
+	assert.Equal(t, float64(0), payload["priority"])
+	assert.Equal(t, float64(0), payload["weight"])
+	assert.Equal(t, float64(993), payload["port"])
+	assert.NotContains(t, payload, "usage", "TLSA fields must be omitted for other types")
+
+	require.NotNil(t, rec.Weight)
+	require.NotNil(t, rec.Port)
+	assert.Equal(t, 0, *rec.Weight)
+	assert.Equal(t, 993, *rec.Port)
+}
+
+func TestAddRecordSendsTLSAFields(t *testing.T) {
+	var payload map[string]any
+	client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&payload))
+		_, _ = io.WriteString(w, `{"success":true,"code":0,"response":{"id":8,"name":"_25._tcp.mail.example.com.","type":"TLSA","usage":3,"selector":1,"matching_type":1,"data":"aa"}}`)
+	})
+
+	usage, selector, matchingType := 3, 1, 1
+	rec, err := client.AddRecord(context.Background(), Record{
+		Name:         "_25._tcp.mail.example.com.",
+		Type:         RecordTypeTLSA,
+		Data:         "aa",
+		Usage:        &usage,
+		Selector:     &selector,
+		MatchingType: &matchingType,
+	})
+	require.NoError(t, err)
+
+	assert.Equal(t, float64(3), payload["usage"])
+	assert.Equal(t, float64(1), payload["selector"])
+	assert.Equal(t, float64(1), payload["matching_type"])
+	assert.NotContains(t, payload, "weight", "SRV fields must be omitted for other types")
+
+	require.NotNil(t, rec.MatchingType)
+	assert.Equal(t, 1, *rec.MatchingType)
+}
+
 func TestListRecordsByDomainEscapesPath(t *testing.T) {
 	var gotPath string
 	client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
