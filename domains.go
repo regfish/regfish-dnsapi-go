@@ -167,12 +167,17 @@ type nameserversUpdateRequest struct {
 }
 
 // PutNameserversByDomain delegates the domain to one of the account's vanity
-// nameserver sets, or — with a nil vanitySetID — back to the regfish standard
+// nameserver sets, or (with a nil vanitySetID) back to the regfish standard
 // nameservers. Free-form nameservers are not supported by this endpoint;
 // external delegations are managed in the regfish dash.
 //
-// The change is subject to the Domain-Guardian, the domain's status and a
-// daily per-domain change limit, which surface as 403, 409 and 429.
+// The change is subject to the Domain-Guardian (403), the domain's status, its
+// plan and nameserver-change fees (409), and daily limits of 5 changes per
+// domain and 50 per account (429, CodeNameserverRateLimited). An attempt counts
+// against the limits before those checks run, so a refused attempt and one
+// that changes nothing use up the budget as well: read the current state with
+// GetNameserversByDomain first. The answer shows the delegation regfish
+// stored, not a confirmation by the registry.
 func (c *Client) PutNameserversByDomain(ctx context.Context, domain string, vanitySetID *int) (Nameservers, error) {
 	var out Nameservers
 	body := nameserversUpdateRequest{VanitySetID: vanitySetID}
@@ -189,10 +194,14 @@ type Authinfo struct {
 // RequestAuthinfoByDomain generates the domain's transfer authorization code
 // at the registry.
 //
-// The code enables an outbound transfer — request it only on the domain
+// The code enables an outbound transfer: request it only on the domain
 // owner's explicit demand. Requests are guarded by the Domain-Guardian and
 // limited to 3 per domain and 10 per account per day; every issued code is
 // recorded in the domain guard log.
+//
+// CodeAuthinfoUnavailable (HTTP 502) covers both a transient registry fault
+// and a registry that does not issue codes at all; only Reason tells them
+// apart. Do not retry it in a loop.
 func (c *Client) RequestAuthinfoByDomain(ctx context.Context, domain string) (Authinfo, error) {
 	var out Authinfo
 	err := c.doJSON(ctx, "POST", "/domains/"+pathSegment(domain)+"/authinfo", nil, &out)

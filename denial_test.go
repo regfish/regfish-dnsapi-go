@@ -65,13 +65,13 @@ func TestDenialOfEveryWireShape(t *testing.T) {
 		{
 			name:   "guardian on nameservers (domains.ts:312)",
 			status: http.StatusForbidden,
-			body:   `{"success":false,"code":18002,"message":"Domain-Guardian is active for nameserver changes on this domain — please confirm the change in the regfish dash."}`,
+			body:   `{"success":false,"code":18002,"message":"Domain-Guardian is active for nameserver changes on this domain. Please confirm the change in the regfish dash."}`,
 			want:   DenialGuardian,
 		},
 		{
 			name:   "guardian on auth code (domains.ts:416)",
 			status: http.StatusForbidden,
-			body:   `{"success":false,"code":18002,"message":"Domain-Guardian is active for auth-code requests on this domain — please confirm in the regfish dash."}`,
+			body:   `{"success":false,"code":18002,"message":"Domain-Guardian is active for auth-code requests on this domain. Please confirm in the regfish dash."}`,
 			want:   DenialGuardian,
 		},
 		{
@@ -136,7 +136,7 @@ func TestDenialOfEveryWireShape(t *testing.T) {
 		},
 		{
 			// A bad challenge value is the caller's to fix, not a capability
-			// decision — it must not be classified as permanent.
+			// decision; it must not be classified as permanent.
 			name:   "ACME value validation (acme.ts:168)",
 			status: http.StatusExpectationFailed,
 			body:   `{"success":false,"code":15004,"error":"ACME value must be a 43-character base64url token"}`,
@@ -171,7 +171,7 @@ func TestGuardianAndGenericFiveHundredSeparate(t *testing.T) {
 	generic := errFor(t, http.StatusInternalServerError,
 		`{"success":false,"code":1,"error":"Could not create record"}`)
 
-	// Both are HTTP 500 with code 1 — a retry policy keyed on status alone
+	// Both are HTTP 500 with code 1: a retry policy keyed on status alone
 	// cannot tell them apart, which is the whole point of the classifier.
 	assert.Equal(t, StatusCode(guardian), StatusCode(generic))
 	assert.Equal(t, ErrorCode(guardian), ErrorCode(generic))
@@ -220,7 +220,7 @@ func TestDeniedOperationExtraction(t *testing.T) {
 }
 
 // The scope and unmapped templates are the same sentence with a different
-// subject, so a loose pattern would cross-match them — and they have opposite
+// subject, so a loose pattern would cross-match them, and they have opposite
 // remedies.
 func TestScopeAndUnmappedDoNotCrossMatch(t *testing.T) {
 	scope := errFor(t, http.StatusForbidden,
@@ -293,7 +293,7 @@ func TestReasonReadsBothFields(t *testing.T) {
 	// (middleware.ts:54): the diagnosis is in "error", the follow-up
 	// instruction in "message". Reading them the other way round would render
 	// "Please check your request and try again.: Invalid JSON payload
-	// received." — as if the instruction had caused the error.
+	// received.", as if the instruction had caused the error.
 	both := errFor(t, http.StatusBadRequest,
 		`{"success":false,"error":"Invalid JSON payload received.","message":"Please check your request and try again."}`)
 	require.ErrorAs(t, both, &e)

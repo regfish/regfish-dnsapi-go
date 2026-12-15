@@ -74,7 +74,9 @@ type DNSSECCapabilities struct {
 type DNSSECJob struct {
 	ID     int    `json:"id"`
 	Action string `json:"action"`
-	Mode   string `json:"mode"`
+	// Mode is upper case here ("REGFISH"), unlike DNSSEC.Mode; compare it
+	// with strings.EqualFold.
+	Mode string `json:"mode"`
 	// Status is one of PENDING, RUNNING, WAITING, OK, ERROR or CANCELLED.
 	Status            string  `json:"status"`
 	Source            string  `json:"source"`
@@ -155,8 +157,8 @@ func (c *Client) PutDNSSECByDomain(ctx context.Context, domain string, req DNSSE
 	return out, err
 }
 
-// CancelDNSSECByDomain cancels a pending DNSSEC activation or — for
-// regfish-managed nameservers — a pending deactivation. The API answers 409
+// CancelDNSSECByDomain cancels a pending DNSSEC activation or, for
+// regfish-managed nameservers, a pending deactivation. The API answers 409
 // when no cancellable transition exists.
 func (c *Client) CancelDNSSECByDomain(ctx context.Context, domain string) (DNSSEC, error) {
 	var out DNSSEC

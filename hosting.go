@@ -38,7 +38,7 @@ type HostingAlias struct {
 }
 
 // HostingDatabase is a database of a hosting package. Credentials are never
-// returned by the API — database passwords are available only in the dash.
+// returned by the API; database passwords are available only in the dash.
 type HostingDatabase struct {
 	Name string `json:"name"`
 	User string `json:"user"`

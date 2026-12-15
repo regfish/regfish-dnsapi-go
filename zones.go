@@ -47,16 +47,30 @@ type ZoneCounts struct {
 }
 
 // ZoneRecord is the superset record representation returned by the detailed
-// zone endpoint. Unlike ListRecordsByDomain this includes NS records.
+// zone endpoint. Unlike ListRecordsByDomain this includes NS records. SRV and
+// TLSA records carry their parameters in the same fields as Record, with Data
+// holding the target or the hexadecimal association data.
 type ZoneRecord struct {
 	ID int `json:"id"`
-	// Name is "@" for apex records and fully qualified otherwise.
-	Name       string `json:"name"`
-	Type       string `json:"type"`
-	Data       string `json:"data"`
-	Priority   *int   `json:"priority,omitempty"`
-	Flags      *int   `json:"flags,omitempty"`
-	Tag        string `json:"tag,omitempty"`
+	// Name is fully qualified and ends with a period, the zone apex included
+	// ("example.com."). The OpenAPI description promises "@" for the apex,
+	// but the API does not send it.
+	Name     string `json:"name"`
+	Type     string `json:"type"`
+	Data     string `json:"data"`
+	Priority *int   `json:"priority,omitempty"`
+	Flags    *int   `json:"flags,omitempty"`
+	Tag      string `json:"tag,omitempty"`
+
+	// Weight and Port belong to SRV records.
+	Weight *int `json:"weight,omitempty"`
+	Port   *int `json:"port,omitempty"`
+
+	// Usage, Selector and MatchingType belong to TLSA records.
+	Usage        *int `json:"usage,omitempty"`
+	Selector     *int `json:"selector,omitempty"`
+	MatchingType *int `json:"matching_type,omitempty"`
+
 	TTL        int    `json:"ttl"`
 	Auto       bool   `json:"auto"`
 	Active     bool   `json:"active"`
@@ -82,7 +96,8 @@ func (c *Client) ListDNSZones(ctx context.Context) ([]ZoneSummary, error) {
 }
 
 // GetDNSZoneByDomain retrieves the complete DNS zone of a domain, including
-// all records and NS entries.
+// all records and NS entries. A zone without a domain of the account (one
+// listed by ListDNSZones for an external domain) answers 404.
 func (c *Client) GetDNSZoneByDomain(ctx context.Context, domain string) (ZoneDetail, error) {
 	var out ZoneDetail
 	err := c.doJSON(ctx, "GET", "/dns/zones/"+pathSegment(domain), nil, &out)
@@ -90,6 +105,8 @@ func (c *Client) GetDNSZoneByDomain(ctx context.Context, domain string) (ZoneDet
 }
 
 // ExportDNSZoneBindByDomain exports the zone as a BIND-compatible zone file.
+// A zone without a domain of the account answers 404, as with
+// GetDNSZoneByDomain.
 // Non-standard ALIAS records are included as comments and, where possible, as
 // resolved A records.
 func (c *Client) ExportDNSZoneBindByDomain(ctx context.Context, domain string) ([]byte, error) {

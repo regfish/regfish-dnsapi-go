@@ -38,7 +38,7 @@ func TestKeyKindFromWire(t *testing.T) {
 		},
 		{
 			// An RBAC key granted nothing is a valid state and the opposite of
-			// a legacy key — encoding/json is what preserves the distinction.
+			// a legacy key; encoding/json is what preserves the distinction.
 			name:     "RBAC key with no grants: permissions []",
 			response: `{"key_id":"kAbC","token_l4":"7f2a","permissions":[],"scope":null,"customer_id":42}`,
 			want:     KeyKindRBAC,
@@ -156,7 +156,7 @@ func TestCheckPermissionsLeavesNonRBACKeysUndiagnosed(t *testing.T) {
 	})
 }
 
-// A key can carry a scope AND a permission list — the two server columns are
+// A key can carry a scope AND a permission list: the two server columns are
 // independent. An absent permission is then still a firm answer, and swallowing
 // it would report a broken key as healthy.
 func TestScopedKeyWithPermissionListStillReportsMissing(t *testing.T) {
@@ -267,7 +267,7 @@ func TestClientNeverRefusesLocally(t *testing.T) {
 	require.Error(t, err)
 
 	// The request went out, and the denial the caller sees is the server's own,
-	// carrying the permission name — not something the library invented.
+	// carrying the permission name, not something the library invented.
 	assert.Equal(t, []string{"/meta/token", "/dns/rr"}, calls)
 	assert.Equal(t, DenialPermission, DenialOf(err))
 	perm, ok := MissingPermission(err)

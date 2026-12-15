@@ -3,11 +3,13 @@ package regfishapi
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -165,7 +167,7 @@ func TestListRecordsByDomainEscapesPath(t *testing.T) {
 	var gotPath string
 	client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 		gotPath = r.URL.EscapedPath()
-		_, _ = io.WriteString(w, `{"success":true,"code":0,"response":[{"id":1,"name":"@","type":"A","data":"10.0.0.1"}]}`)
+		_, _ = io.WriteString(w, `{"success":true,"code":0,"response":[{"id":1,"name":"example.com.","type":"A","data":"10.0.0.1"}]}`)
 	})
 
 	records, err := client.ListRecordsByDomain(context.Background(), "../../etc/passwd")
@@ -237,7 +239,7 @@ func TestDeleteRecordByRRID(t *testing.T) {
 		_, _ = io.WriteString(w, `{"success":true,"code":0,"error":"Record successfully deleted"}`)
 	})
 
-	// The API reports the deletion in the "error" field on success — that must
+	// The API reports the deletion in the "error" field on success; that must
 	// not be mistaken for a failure.
 	require.NoError(t, client.DeleteRecordByRRID(context.Background(), 7))
 }
@@ -305,7 +307,10 @@ func TestGetDNSZoneByDomainFlattensSummary(t *testing.T) {
 			"record_count":2,"dnssec_state":"active",
 			"counts":{"records_total":2,"records_active":2,"records_auto":1,"records_manual":1,"by_type":{"A":1,"NS":1}},
 			"dnssec":{"configured":true,"dnssec_state":"active","mode":"regfish"},
-			"records":[{"id":1,"name":"@","type":"A","data":"10.0.0.1","ttl":600,"auto":false,"active":true,"ts_created":1,"ts_updated":2}]}}`)
+			"records":[
+				{"id":1,"name":"example.com.","type":"A","data":"10.0.0.1","ttl":600,"auto":false,"active":true,"ts_created":1,"ts_updated":2},
+				{"id":2,"name":"_sip._tcp.example.com.","type":"SRV","data":"sip.example.com.","priority":10,"weight":5,"port":5060,"ttl":600,"auto":false,"active":true,"ts_created":1,"ts_updated":2},
+				{"id":3,"name":"_443._tcp.www.example.com.","type":"TLSA","data":"ab12","usage":3,"selector":1,"matching_type":1,"ttl":600,"auto":false,"active":true,"ts_created":1,"ts_updated":2}]}}`)
 	})
 
 	zone, err := client.GetDNSZoneByDomain(context.Background(), "example.com")
@@ -315,8 +320,22 @@ func TestGetDNSZoneByDomainFlattensSummary(t *testing.T) {
 	assert.Equal(t, DNSSECDisplayActive, zone.DNSSECState)
 	assert.Equal(t, DNSSECModeRegfish, zone.DNSSEC.Mode)
 	assert.Equal(t, 1, zone.Counts.ByType["A"])
-	require.Len(t, zone.Records, 1)
-	assert.Equal(t, "@", zone.Records[0].Name)
+	require.Len(t, zone.Records, 3)
+	// The API names the apex fully qualified, not "@".
+	assert.Equal(t, "example.com.", zone.Records[0].Name)
+
+	srv := zone.Records[1]
+	require.NotNil(t, srv.Priority)
+	require.NotNil(t, srv.Weight)
+	require.NotNil(t, srv.Port)
+	assert.Equal(t, []int{10, 5, 5060}, []int{*srv.Priority, *srv.Weight, *srv.Port})
+	assert.Equal(t, "sip.example.com.", srv.Data)
+
+	tlsa := zone.Records[2]
+	require.NotNil(t, tlsa.Usage)
+	require.NotNil(t, tlsa.Selector)
+	require.NotNil(t, tlsa.MatchingType)
+	assert.Equal(t, []int{3, 1, 1}, []int{*tlsa.Usage, *tlsa.Selector, *tlsa.MatchingType})
 }
 
 func TestExportZoneReturnsRawBody(t *testing.T) {
@@ -530,4 +549,197 @@ func TestResponseBodyIsCapped(t *testing.T) {
 	})
 	_, err = client.ListDNSZones(context.Background())
 	require.NoError(t, err)
+}
+
+func TestAccountLockIsNotAMissingPermission(t *testing.T) {
+	client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, `{"success":false,"code":21001,"error":"Account locked: write access is suspended.","message":"Account locked: write access is suspended."}`)
+	})
+
+	_, err := client.AddRecord(context.Background(), Record{Name: "www.example.com.", Type: RecordTypeA, Data: "10.0.0.1"})
+	require.Error(t, err)
+	assert.Equal(t, DenialAccountLocked, DenialOf(err))
+	assert.Equal(t, "account-locked", DenialOf(err).String())
+	assert.False(t, IsPermissionDenied(err), "a locked account is no missing permission")
+	assert.True(t, IsPermanent(err))
+	assert.False(t, IsRetryable(err))
+	_, named := MissingPermission(err)
+	assert.False(t, named)
+}
+
+func TestQuotaCodeDecidesWhateverTheStatus(t *testing.T) {
+	client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = io.WriteString(w, `{"success":false,"code":16011,"error":"Daily certificate order limit reached."}`)
+	})
+
+	_, err := client.CreateCertificate(context.Background(), TLSCertificateRequest{SKU: "x", CommonName: "example.com"})
+	require.Error(t, err)
+	assert.Equal(t, DenialQuota, DenialOf(err))
+	assert.False(t, IsPermanent(err))
+	assert.False(t, IsRetryable(err), "a daily budget cannot be cleared by a retry")
+}
+
+func TestRetryAfter(t *testing.T) {
+	cases := map[string]struct {
+		header string
+		want   time.Duration
+		ok     bool
+	}{
+		"seconds":  {"30", 30 * time.Second, true},
+		"absent":   {"", 0, false},
+		"garbage":  {"soon", 0, false},
+		"negative": {"-5", 0, false},
+	}
+	for name, tc := range cases {
+		tc := tc
+		t.Run(name, func(t *testing.T) {
+			client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+				if tc.header != "" {
+					w.Header().Set("Retry-After", tc.header)
+				}
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = io.WriteString(w, `{"success":false,"code":1,"error":"Too many failed sign-ins"}`)
+			})
+			_, err := client.ListDNSZones(context.Background())
+			wait, ok := RetryAfter(err)
+			assert.Equal(t, tc.ok, ok)
+			assert.Equal(t, tc.want, wait)
+			assert.True(t, IsRetryable(err))
+		})
+	}
+
+	t.Run("http date", func(t *testing.T) {
+		client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Retry-After", time.Now().Add(time.Hour).UTC().Format(http.TimeFormat))
+			w.WriteHeader(http.StatusTooManyRequests)
+		})
+		_, err := client.ListDNSZones(context.Background())
+		wait, ok := RetryAfter(err)
+		require.True(t, ok)
+		assert.Greater(t, wait, 58*time.Minute)
+	})
+}
+
+func TestIsRetryable(t *testing.T) {
+	cases := []struct {
+		name   string
+		status int
+		body   string
+		want   bool
+	}{
+		{"bad request", http.StatusBadRequest, `{"success":false,"code":14001,"error":"invalid"}`, false},
+		{"not found", http.StatusNotFound, `{"success":false,"code":15001,"error":"not found"}`, false},
+		{"conflict", http.StatusConflict, `{"success":false,"code":18003,"error":"not allowed"}`, false},
+		{"already exists", http.StatusExpectationFailed, `{"success":false,"code":15003,"error":"Record already exists"}`, false},
+		{"missing permission", http.StatusForbidden, `{"success":false,"message":"API key lacks permission 'dns:write'."}`, false},
+		{"server fault", http.StatusInternalServerError, `{"success":false,"code":1,"error":"Could not save record"}`, true},
+		{"domain guardian", http.StatusInternalServerError, `{"success":false,"code":1,"error":"Blocked by Domain Guardian: confirm in the dash."}`, false},
+		{"bad gateway", http.StatusBadGateway, `<html>proxy</html>`, true},
+		{"unavailable", http.StatusServiceUnavailable, ``, true},
+		{"gateway timeout", http.StatusGatewayTimeout, ``, true},
+		{"daily budget", http.StatusTooManyRequests, `{"success":false,"code":18004,"error":"limit"}`, false},
+		{"minute limiter", http.StatusTooManyRequests, `{"success":false,"code":1,"error":"slow down"}`, true},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			})
+			_, err := client.ListDNSZones(context.Background())
+			require.Error(t, err)
+			assert.Equal(t, tc.want, IsRetryable(err))
+		})
+	}
+
+	t.Run("no answer", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+		base := srv.URL
+		srv.Close()
+		_, err := NewClient("k", WithBaseURL(base)).ListDNSZones(context.Background())
+		require.Error(t, err)
+		assert.True(t, IsRetryable(err))
+	})
+
+	t.Run("not an answer problem", func(t *testing.T) {
+		assert.False(t, IsRetryable(nil))
+		assert.False(t, IsRetryable(context.Canceled))
+		assert.False(t, IsRetryable(ErrIncompleteResponse))
+		assert.False(t, IsRetryable(ErrInvalidEndpoint))
+	})
+}
+
+func TestRequestContextRejectsEndpointsWithoutSlash(t *testing.T) {
+	contacted := false
+	client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) { contacted = true })
+
+	for _, endpoint := range []string{"@other.example/x", ".other.example/x", "dns/zones", ""} {
+		_, err := client.RequestContext(context.Background(), http.MethodGet, endpoint, nil, nil)
+		require.ErrorIs(t, err, ErrInvalidEndpoint, endpoint)
+	}
+	assert.False(t, contacted)
+
+	_, err := client.RequestContext(context.Background(), http.MethodGet, "/dns/zones", nil, nil)
+	require.NoError(t, err)
+	assert.True(t, contacted)
+}
+
+func TestFilenameFromContentDisposition(t *testing.T) {
+	cases := map[string]string{
+		`attachment; filename="certificate-example.com.pem"`: "certificate-example.com.pem",
+		`attachment; filename=plain.zip`:                     "plain.zip",
+		`attachment; filename="../../etc/passwd"`:            "passwd",
+		`attachment; filename="..\\..\\boot.ini"`:            "boot.ini",
+		`attachment; filename="/"`:                           "",
+		`attachment; filename=".."`:                          "",
+		`attachment; filename=""`:                            "",
+		`attachment`:                                         "",
+		`garbage;;=`:                                         "",
+		``:                                                   "",
+	}
+	for header, want := range cases {
+		assert.Equal(t, want, filenameFromContentDisposition(header), header)
+	}
+}
+
+func TestZeroClientHasTimeoutAndUserAgent(t *testing.T) {
+	var gotUA string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotUA = r.Header.Get("User-Agent")
+		_, _ = io.WriteString(w, `{"success":true,"code":0,"response":[]}`)
+	}))
+	defer srv.Close()
+
+	client := &Client{BaseURL: srv.URL, APIKey: "k"}
+	_, err := client.ListDNSZones(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, DefaultUserAgent, gotUA)
+	assert.NotZero(t, client.httpClient().Timeout, "a zero Client must not wait forever")
+}
+
+func TestPrintingAClientHidesTheKey(t *testing.T) {
+	client := NewClient("kAbC.secret-part-1234")
+	for _, out := range []string{
+		fmt.Sprintf("%v", client), fmt.Sprintf("%+v", client), fmt.Sprintf("%#v", client),
+		fmt.Sprintf("%v", *client), fmt.Sprintf("%+v", *client), fmt.Sprint(client),
+	} {
+		assert.NotContains(t, out, "secret-part", out)
+		assert.Contains(t, out, "1234", out)
+	}
+}
+
+func TestTokenInfoKindAndAudience(t *testing.T) {
+	info, err := ParseTokenInfo([]byte(`{"key_id":"k","token_l4":"abcd","permissions":["dns:read"],"scope":null,"customer_id":7,"token_kind":"oauth","audience":"https://mcp.example"}`))
+	require.NoError(t, err)
+	assert.Equal(t, TokenKindOAuth, info.TokenKind)
+	require.NotNil(t, info.Audience)
+	assert.Equal(t, "https://mcp.example", *info.Audience)
+
+	info, err = ParseTokenInfo([]byte(`{"key_id":"k","token_l4":"abcd","permissions":null,"scope":null,"customer_id":7,"token_kind":"api_key","audience":null}`))
+	require.NoError(t, err)
+	assert.Equal(t, TokenKindAPIKey, info.TokenKind)
+	assert.Nil(t, info.Audience)
 }

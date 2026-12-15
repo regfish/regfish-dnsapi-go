@@ -4,7 +4,7 @@
 [![Go Reference](https://pkg.go.dev/badge/github.com/regfish/regfish-dnsapi-go.svg)](https://pkg.go.dev/github.com/regfish/regfish-dnsapi-go)
 [![Go Report Card](https://goreportcard.com/badge/github.com/regfish/regfish-dnsapi-go)](https://goreportcard.com/report/github.com/regfish/regfish-dnsapi-go)
 
-Go client for the regfish API v1 — domains, DNS records and zones, DNSSEC,
+Go client for the regfish API v1: domains, DNS records and zones, DNSSEC,
 web hosting and TLS certificates.
 
 ## Install
@@ -56,7 +56,7 @@ Runnable programs live in [`examples/`](examples):
 | [`create-record`](examples/create-record) | create, read and delete a record; branching on the error code |
 | [`permission-check`](examples/permission-check) | inspecting the key and failing a deploy on an under-scoped one |
 | [`zone-export`](examples/zone-export) | zone summary and BIND export |
-| [`resilient-writer`](examples/resilient-writer) | a retry loop that does not hammer a permanent refusal |
+| [`resilient-writer`](examples/resilient-writer) | a retry loop that repeats only transient failures and recognises a create that already succeeded |
 
 ```bash
 RF_API_KEY=... RF_TEST_DOMAIN=example.com go run ./examples/permission-check
@@ -86,6 +86,17 @@ A call that should return a record (`AddRecord`, `PatchRecord`,
 the API reports success without the record, so an empty `Record` never stands
 in for one.
 
+`RequestContext` sends a raw request to any path below the base URL. The path
+must start with `/` (otherwise `ErrInvalidEndpoint`) and is used as given, so
+escape values from elsewhere yourself.
+
+A `Client` is safe for concurrent use; do not change its fields once it is in
+use. Printing it with the `fmt` verbs shows the API key only as its last four
+characters. A `Client` built without `NewClient` gets the same 60 second
+timeout.
+
+Documentation of the API: <https://docs.regfish.com>.
+
 ### Error handling
 
 Every failed call returns an `*APIError` carrying the HTTP status as well as
@@ -103,7 +114,7 @@ case err != nil:
 }
 ```
 
-Use `err.Reason()` rather than reading `Message` or `Detail` directly — the API
+Use `err.Reason()` rather than reading `Message` or `Detail` directly: the API
 puts its explanation in `message` on some endpoints and in `error` on others.
 
 ### Denials: why a call was refused
@@ -124,39 +135,63 @@ case regfishapi.DenialUnmappedOperation:
 	op, _ := regfishapi.DeniedOperation(err) // server-side gap, report it
 	log.Fatalf("regfish has no permission mapping for %q", op)
 case regfishapi.DenialGuardian:
-	log.Print("Domain-Guardian blocked this — confirm it in the dash")
+	log.Print("Domain-Guardian blocked this; confirm it in the dash")
 case regfishapi.DenialQuota:
-	// retry after the window or the UTC day rolls over
+	// wait: RetryAfter(err) if the API named a wait, else the UTC day
+case regfishapi.DenialAccountLocked:
+	log.Fatal("the account is locked for changes; contact regfish support")
 case regfishapi.DenialUnauthenticated:
 	log.Fatal("the API key was not accepted")
 }
 ```
 
 `MissingPermission` and `DeniedOperation` read the name out of the API's own
-message, so they are never stale — but they report `false` if the server ever
+message, so they are never stale, but they report `false` if the server ever
 rewords it. Always handle the not-ok branch.
 
 The shorthands are `IsPermissionDenied`, `IsDomainGuardianBlocked` and
 `IsPermanent`.
 
-**If you retry on 5xx, check `IsDomainGuardianBlocked` first.** The API reports
-a Domain-Guardian block as HTTP 403 on the domain endpoints but as HTTP **500**
-on the DNS record and DNSSEC endpoints, where nothing but the message text
-separates it from a genuine, retryable server fault. A naive retry loop will
-hammer a decision that cannot succeed until a human clicks a button in the dash:
+A locked account (`CodeCustomerAccountLocked`, HTTP 403) is its own denial,
+`DenialAccountLocked`: writes are refused whatever the key holds, reads still
+work, and only regfish support can lift it. It is not a missing permission.
+
+### Retrying
+
+Retry only what `IsRetryable` accepts: a request that got no answer, a 429
+that is not a daily budget, and an HTTP 500, 502, 503 or 504 that is not a
+Domain-Guardian block. The API reports that block as HTTP **500** on the DNS
+record and DNSSEC endpoints, where only the message text separates it from a
+genuine server fault; `IsRetryable` checks it. Every 4xx is final.
 
 ```go
 for attempt := 0; attempt < 5; attempt++ {
 	_, err = client.AddRecord(ctx, record)
-	if err == nil || regfishapi.IsPermanent(err) {
+	if err == nil || !regfishapi.IsRetryable(err) {
 		break
 	}
-	time.Sleep(time.Duration(1<<attempt) * time.Second)
+	wait := time.Duration(1<<attempt) * time.Second
+	if after, ok := regfishapi.RetryAfter(err); ok {
+		wait = after
+	}
+	time.Sleep(wait)
 }
 ```
 
-`IsPermanent` is one-directional: true means no retry can clear it, false means
-only "not known to be permanent". Cap your retries either way.
+Whether a repetition is **safe** is a different question. A create or an order
+whose answer was lost may have taken effect:
+
+- A repeated `AddRecord` fails with `CodeResourceRecordAlreadyExists`; after a
+  retry that means the first attempt succeeded.
+  [`resilient-writer`](examples/resilient-writer) shows how to handle it.
+- **Never retry `CreateCertificate` blindly.** The order is placed with the CA
+  and billed at once, the API has no idempotency key, and a second call places
+  and bills a second order. Look for the order with `ListCertificates` first.
+- `RequestAuthinfoByDomain` and `PutNameserversByDomain` use up daily budgets
+  with every attempt, refused ones included.
+
+`IsPermanent` is the opposite, one-directional test: true means no retry can
+clear the refusal, false only "not known to be permanent".
 
 ### API keys and permissions
 
@@ -165,7 +200,7 @@ them apart:
 
 | Kind | `permissions` on the wire | Meaning |
 | --- | --- | --- |
-| `KeyKindLegacy` | `null` | Created before RBAC — full access |
+| `KeyKindLegacy` | `null` | Created before RBAC, full access |
 | `KeyKindRBAC` | `[...]`, possibly `[]` | Exactly the listed permissions; `[]` means none |
 | `KeyKindCapability` | `null`, plus a `scope` | Platform credential (e.g. ACME DNS-01), limited to a fixed set of operations whatever its permissions |
 
@@ -178,7 +213,7 @@ info, err := client.GetTokenInfo(ctx)
 switch info.Permits(regfishapi.PermissionDNSWrite) {
 case regfishapi.DecisionAllowed: // probably fine
 case regfishapi.DecisionDenied:  // will be refused
-case regfishapi.DecisionUnknown: // scope-bound key — permissions do not describe it
+case regfishapi.DecisionUnknown: // scope-bound key; permissions do not describe it
 }
 ```
 
@@ -204,8 +239,13 @@ land in `report.Undetermined` and a `Missing`-only check would wave it through.
 server's operation-to-permission table, so it can never deny something the
 server would have allowed, and it cannot go stale when regfish adds an
 endpoint. `CheckPermissions` and `Permits` are advisory diagnostics; the API
-remains the only authority. A clean report is not a promise either — it cannot
+remains the only authority. A clean report is not a promise either: it cannot
 see Domain-Guardian rules, domain ownership, plan entitlements or quotas.
+
+`TokenInfo.TokenKind` tells a regfish API key (`api_key`) from an OAuth access
+token (`oauth`). For OAuth tokens `TokenInfo.Audience` names the resource the
+token was issued for; a resource server must reject tokens minted for anything
+else.
 
 To rehydrate cached token metadata, use `ParseTokenInfo` rather than
 `json.Unmarshal`: a payload that lost its `permissions` member would otherwise
@@ -213,13 +253,18 @@ decode to a nil slice and read as a legacy key with full access.
 
 ## Coverage
 
-All v1 operations are implemented. Every method takes a `context.Context` as
-its first argument.
+39 of the 48 operations of API version 1.12.0 are implemented. Not yet covered:
+`CheckDomainAvailability`, `PrepareOrder`, `SearchHelp`, the DNS return from
+external nameservers (`GetDnsReturnByDomain`, `StartDnsReturnByDomain`,
+`UpdateDnsReturnByDomain`, `CancelDnsReturnByDomain`),
+`ImportCloudflareZoneByDomain` and `ListWebForwardsByDomain`; `RequestContext`
+reaches them meanwhile. Every method takes a `context.Context` as its first
+argument.
 
 The **Permission** column is what to pass to `CheckPermissions`. It is
-documentation, not enforcement — the library never consults it, so it cannot
+documentation, not enforcement: the library never consults it, so it cannot
 cause a request to be refused. It mirrors the server's mapping as of API
-version 1.6.2 (2026-08-01); `/meta/token` and the dash are authoritative. Note
+version 1.12.0; `/meta/token` and the dash are authoritative. Note
 that read and write do not split the way the method names suggest:
 `DownloadCertificate` needs `tls:read`, and every hosting method needs
 `hosting:read`.
@@ -232,9 +277,9 @@ case (`ListRecordsByDomain` → `GetRecordsByDomain`).
 
 | Method | Endpoint | operationId | Permission |
 | --- | --- | --- | --- |
-| `GetTokenInfo` | `GET /meta/token` | `GetTokenInfo` | — (any valid key) |
-| `CheckPermissions` | `GET /meta/token` | `GetTokenInfo` | — (any valid key) |
-| `DownloadOpenAPISpec` | `GET /openapi.yaml` | `DownloadOpenAPISpec` | — (any valid key) |
+| `GetTokenInfo` | `GET /meta/token` | `GetTokenInfo` | any valid key |
+| `CheckPermissions` | `GET /meta/token` | `GetTokenInfo` | any valid key |
+| `DownloadOpenAPISpec` | `GET /openapi.yaml` | `DownloadOpenAPISpec` | any customer key (not ACME) |
 
 ### Domains
 
@@ -257,11 +302,16 @@ case (`ListRecordsByDomain` → `GetRecordsByDomain`).
 | `PatchRecordByRRID` | `PATCH /dns/rr/{rrid}` | `PatchRecordByRRID` | `dns:write` |
 | `DeleteRecordByRRID` | `DELETE /dns/rr/{rrid}` | `DeleteRecordByRRID` | `dns:write` |
 
-`AddRecord` detects the zone from the record's fully qualified `Name`.
-`PatchRecord` matches an existing record by name and type — and, for every
-type except `A` and `AAAA`, by its current data — and requires a unique match;
-use `PatchRecordByRRID` to change a record's name or type. `ListRecordsByDomain`
-does not include `NS` records; `GetDNSZoneByDomain` does.
+Names are fully qualified and end with a period, in requests and responses
+alike; the API returns the zone apex as `example.com.`, not as `@`.
+`AddRecord` detects the zone from the record's `Name`. `PatchRecord` matches
+an existing record by name and type (and, for every type except `A` and
+`AAAA`, by its current data, for SRV, CAA and TLSA by every field) and
+requires a unique match, so it can change TTL, annotation, an MX priority and
+an address, but no other value; use `PatchRecordByRRID` for that and to change
+a record's name or type. Both patch methods turn a record regfish manages into
+a manual one. `ListRecordsByDomain` does not include `NS` records;
+`GetDNSZoneByDomain` does.
 
 ### DNS zones
 
@@ -309,7 +359,7 @@ does not include `NS` records; `GetDNSZoneByDomain` does.
 | `GetOrganizationByID` | `GET /tls/organization/{id}` | `GetOrganizationByID` | `tls:read` |
 | `PatchOrganizationByID` | `PATCH /tls/organization/{id}` | `PatchOrganizationByID` | `tls:write` |
 
-## Migration from v0
+## Migration from v0.1.1
 
 The previous methods still work and delegate to the new ones, but they are
 deprecated because they cannot be cancelled:
@@ -324,7 +374,7 @@ deprecated because they cannot be cancelled:
 | `GetRecordsByDomain(domain)` | `ListRecordsByDomain(ctx, domain)` |
 | `Request(...)` | `RequestContext(ctx, ...)` |
 
-Behavioural changes to be aware of — this is not a drop-in no-op:
+Behavioural changes to be aware of (this is not a drop-in no-op):
 
 - Failed requests now return `*APIError` with the API's error code and message
   instead of a bare `request failed with status code N`. Code that matched on
@@ -335,6 +385,8 @@ Behavioural changes to be aware of — this is not a drop-in no-op:
 - Write payloads no longer carry `id`, and `Record` gained four read-only
   response fields (`Auto`, `Active`, `TSCreated`, `TSUpdated`), which changes
   what `json.Marshal` of a `Record` produces.
+
+Changes between later versions are listed in [CHANGELOG.md](CHANGELOG.md).
 
 ## Testing
 

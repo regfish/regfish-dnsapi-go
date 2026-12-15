@@ -15,7 +15,7 @@ const ScopeACMEDNSChallenge = "acme-dns-challenge"
 type KeyKind int
 
 const (
-	// KeyKindUnknown means no key metadata is available — the zero TokenInfo,
+	// KeyKindUnknown means no key metadata is available: the zero TokenInfo,
 	// or one from a GetTokenInfo call that failed.
 	KeyKindUnknown KeyKind = iota
 	// KeyKindLegacy is a key created before RBAC: Permissions is nil and the
@@ -50,8 +50,8 @@ func (k KeyKind) String() string {
 //
 // Scope wins over Permissions, mirroring the server, where the scope gate runs
 // before the RBAC gate. A capability-scoped key carries no permission list, so
-// testing Permissions first would read it as a legacy full-access key —
-// exactly backwards.
+// testing Permissions first would read it as a legacy full-access key,
+// which is exactly backwards.
 func (t TokenInfo) Kind() KeyKind {
 	switch {
 	case t.Scope != nil && *t.Scope != "":
@@ -162,14 +162,14 @@ type PermissionReport struct {
 	// a scope gate that permissions do not describe, so holding the permission
 	// does not mean the call will be allowed. An unpopulated TokenInfo lands
 	// there too. Gating a deployment on len(Missing) alone therefore passes a
-	// scope-bound key that cannot do the work — use Satisfied.
+	// scope-bound key that cannot do the work; use Satisfied.
 	Granted      []string
 	Missing      []string
 	Undetermined []string
 }
 
 // Satisfied reports whether every requested permission was positively
-// confirmed — nothing missing and nothing undetermined.
+// confirmed: nothing missing and nothing undetermined.
 //
 // It is the honest gate for a startup check. It is still only a statement about
 // the key's permissions: Domain-Guardian rules, domain ownership, plan
