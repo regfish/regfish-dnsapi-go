@@ -75,6 +75,17 @@ client := regfishapi.NewClient(apiKey,
 The default endpoint is `https://api.regfish.de`. `https://api.regfish.com`
 serves the same API and is the endpoint listed in the OpenAPI specification.
 
+The client does not follow redirects: the API never sends one, and following
+it would hand the `x-api-key` header to the host it names. A 3xx answer comes
+back as `*APIError`. This also holds for a client passed with
+`WithHTTPClient`, unless that client sets `CheckRedirect` itself. Response
+bodies larger than 32 MiB fail with `ErrResponseTooLarge`.
+
+A call that should return a record (`AddRecord`, `PatchRecord`,
+`PatchRecordByRRID`, `GetRecordByRRID`) fails with `ErrIncompleteResponse` if
+the API reports success without the record, so an empty `Record` never stands
+in for one.
+
 ### Error handling
 
 Every failed call returns an `*APIError` carrying the HTTP status as well as

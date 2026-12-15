@@ -1,6 +1,9 @@
 package regfishapi
 
-import "context"
+import (
+	"context"
+	"fmt"
+)
 
 // Record type constants accepted by the API.
 const (
@@ -100,11 +103,24 @@ func (r Record) payload() recordPayload {
 	}
 }
 
+// doRecord performs a request whose answer is a single record. The API sends
+// the stored record with every successful read, create and update; an answer
+// without a record ID is therefore rejected as ErrIncompleteResponse instead
+// of being handed on as a record with empty fields.
+func (c *Client) doRecord(ctx context.Context, method, endpoint string, body interface{}) (Record, error) {
+	var out Record
+	if err := c.doJSON(ctx, method, endpoint, body, &out); err != nil {
+		return Record{}, err
+	}
+	if out.ID == 0 {
+		return Record{}, fmt.Errorf("%s %s: %w", method, endpoint, ErrIncompleteResponse)
+	}
+	return out, nil
+}
+
 // GetRecordByRRID retrieves details about a specific DNS record by RRID.
 func (c *Client) GetRecordByRRID(ctx context.Context, rrid int) (Record, error) {
-	var out Record
-	err := c.doJSON(ctx, "GET", "/dns/rr/"+itoa(rrid), nil, &out)
-	return out, err
+	return c.doRecord(ctx, "GET", "/dns/rr/"+itoa(rrid), nil)
 }
 
 // AddRecord creates a new DNS record. The zone is detected automatically from
@@ -121,9 +137,7 @@ func (c *Client) GetRecordByRRID(ctx context.Context, rrid int) (Record, error) 
 // cannot look it up. Re-posting the identical name and value returns the record
 // with its ID so it can then be deleted.
 func (c *Client) AddRecord(ctx context.Context, record Record) (Record, error) {
-	var out Record
-	err := c.doJSON(ctx, "POST", "/dns/rr", record.payload(), &out)
-	return out, err
+	return c.doRecord(ctx, "POST", "/dns/rr", record.payload())
 }
 
 // PatchRecord updates a DNS record identified by its name and type — and, for
@@ -131,17 +145,13 @@ func (c *Client) AddRecord(ctx context.Context, record Record) (Record, error) {
 // change a record's name or type, or when several records share the same
 // name/type combination: this endpoint requires a unique match.
 func (c *Client) PatchRecord(ctx context.Context, record Record) (Record, error) {
-	var out Record
-	err := c.doJSON(ctx, "PATCH", "/dns/rr", record.payload(), &out)
-	return out, err
+	return c.doRecord(ctx, "PATCH", "/dns/rr", record.payload())
 }
 
 // PatchRecordByRRID updates the DNS record with the given RRID. Unlike
 // PatchRecord this can also change the record's name and type.
 func (c *Client) PatchRecordByRRID(ctx context.Context, rrid int, record Record) (Record, error) {
-	var out Record
-	err := c.doJSON(ctx, "PATCH", "/dns/rr/"+itoa(rrid), record.payload(), &out)
-	return out, err
+	return c.doRecord(ctx, "PATCH", "/dns/rr/"+itoa(rrid), record.payload())
 }
 
 // DeleteRecordByRRID deletes the DNS record with the given RRID.
