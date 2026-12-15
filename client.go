@@ -30,6 +30,28 @@ const DefaultBaseURL = "https://api.regfish.de"
 // DefaultUserAgent identifies this client to the API.
 const DefaultUserAgent = "regfish-dnsapi-go"
 
+// maxResponseBytes caps how much of a response body is read. The largest
+// legitimate answers (a zone export, a record list, a certificate chain) stay
+// far below it; the cap keeps a misbehaving endpoint from exhausting memory.
+// It is a variable so that tests can lower it.
+var maxResponseBytes int64 = 32 << 20
+
+// ErrIncompleteResponse is returned when the API reports success but the
+// response does not carry the object the operation promises, for example a
+// created record without its ID. Callers must not treat such an answer as a
+// record: its empty fields would read as "match anything" further down.
+var ErrIncompleteResponse = errors.New("regfish: successful response carried no usable object")
+
+// ErrResponseTooLarge is returned when a response body exceeds the size this
+// client is willing to read.
+var ErrResponseTooLarge = errors.New("regfish: response body too large")
+
+// refuseRedirect is the redirect policy applied to every HTTP client that does
+// not bring its own. The API never redirects. Following one would hand the
+// "x-api-key" header to whatever host the redirect names, because net/http
+// only strips the standard credential headers on a cross-host redirect.
+func refuseRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
 // Client struct holds the API client configuration
 // including the base URL and the API key for authentication.
 type Client struct {
@@ -50,6 +72,11 @@ func WithBaseURL(baseURL string) Option {
 
 // WithHTTPClient sets the underlying HTTP client, for example to configure a
 // custom transport, proxy or timeout.
+//
+// Redirects are not followed unless the given client sets CheckRedirect
+// itself: a client without a redirect policy of its own gets the one of this
+// package, which refuses them so that the API key never travels to another
+// host.
 func WithHTTPClient(hc *http.Client) Option {
 	return func(c *Client) {
 		if hc != nil {
@@ -284,23 +311,24 @@ func (c *Client) doRaw(ctx context.Context, method, endpoint string, body interf
 		req.Header.Set(k, v)
 	}
 
-	httpClient := c.Client
-	if httpClient == nil {
-		httpClient = http.DefaultClient
-	}
-
-	resp, err := httpClient.Do(req)
+	resp, err := c.httpClient().Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to make request: %w", err)
 	}
 	defer resp.Body.Close()
 
-	respBody, err := io.ReadAll(resp.Body)
+	// Read one byte past the cap to tell "exactly at the cap" from "larger".
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("failed to read response body: %w", err)
 	}
+	if int64(len(respBody)) > maxResponseBytes {
+		return nil, fmt.Errorf("%s %s: %w", method, endpoint, ErrResponseTooLarge)
+	}
 
-	if resp.StatusCode >= 400 {
+	// A redirect that was not followed arrives here as a 3xx response. It is
+	// an error like any other unexpected status, never a result.
+	if resp.StatusCode >= 300 {
 		return nil, newAPIError(resp.StatusCode, respBody)
 	}
 
@@ -309,6 +337,22 @@ func (c *Client) doRaw(ctx context.Context, method, endpoint string, body interf
 		ContentType: resp.Header.Get("Content-Type"),
 		Filename:    filenameFromContentDisposition(resp.Header.Get("Content-Disposition")),
 	}, nil
+}
+
+// httpClient returns the HTTP client for one request. A client without a
+// redirect policy of its own is copied and given refuseRedirect; the copy
+// shares transport, cookie jar and timeout with the original.
+func (c *Client) httpClient() *http.Client {
+	base := c.Client
+	if base == nil {
+		base = http.DefaultClient
+	}
+	if base.CheckRedirect != nil {
+		return base
+	}
+	guarded := *base
+	guarded.CheckRedirect = refuseRedirect
+	return &guarded
 }
 
 // doJSON performs a request and unmarshals the "response" member of the API

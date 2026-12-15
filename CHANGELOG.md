@@ -4,6 +4,26 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Security
+
+- **Redirects are no longer followed.** `net/http` strips only the standard
+  credential headers on a cross-host redirect, so a redirect answered by the
+  API host would have carried `x-api-key` to the host it named. A 3xx answer is
+  now returned as `*APIError`. This also applies to a client passed with
+  `WithHTTPClient`, unless it sets `CheckRedirect` itself.
+- **Response bodies are capped at 32 MiB.** A larger answer fails with
+  `ErrResponseTooLarge` instead of being read into memory in full.
+
+### Fixed
+
+- `AddRecord`, `PatchRecord`, `PatchRecordByRRID` and `GetRecordByRRID` return
+  `ErrIncompleteResponse` when the API reports success without the record or
+  without its ID. Such an answer used to come back as a zero `Record` and a nil
+  error. Callers that passed it on, for example to delete "the record just
+  created", then worked with an empty name, type and value.
+
 ## [0.3.0] - 2026-11-30
 
 ### Added

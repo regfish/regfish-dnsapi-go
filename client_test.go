@@ -42,7 +42,7 @@ func TestRequestSendsAuthAndUserAgent(t *testing.T) {
 		gotUA = r.Header.Get("User-Agent")
 		gotAccept = r.Header.Get("Accept")
 		gotContentType = r.Header.Get("Content-Type")
-		_, _ = io.WriteString(w, `{"success":true,"code":0,"response":{}}`)
+		_, _ = io.WriteString(w, `{"success":true,"code":0,"response":{"id":1,"name":"www.example.com.","type":"A","data":"10.0.0.1"}}`)
 	})
 
 	_, err := client.GetRecordByRRID(context.Background(), 1)
@@ -395,4 +395,139 @@ func TestSuccessFalseOnHTTP200IsAnError(t *testing.T) {
 	_, err := client.GetRecordByRRID(context.Background(), 1)
 	require.Error(t, err)
 	assert.Equal(t, CodeFailed, ErrorCode(err))
+}
+
+// A success envelope without the record must not come back as a record: its
+// empty type and data would act as wildcards in a later delete.
+func TestSuccessWithoutRecordIsAnError(t *testing.T) {
+	bodies := map[string]string{
+		"no response member": `{"success":true}`,
+		"null response":      `{"success":true,"code":0,"response":null}`,
+		"empty object":       `{"success":true,"code":0,"response":{}}`,
+		"record without id":  `{"success":true,"code":0,"response":{"name":"www.example.com.","type":"A","data":"10.0.0.1"}}`,
+	}
+	record := Record{Name: "www.example.com.", Type: RecordTypeA, Data: "10.0.0.1"}
+	calls := map[string]func(*Client) (Record, error){
+		"GetRecordByRRID":   func(c *Client) (Record, error) { return c.GetRecordByRRID(context.Background(), 1) },
+		"AddRecord":         func(c *Client) (Record, error) { return c.AddRecord(context.Background(), record) },
+		"PatchRecord":       func(c *Client) (Record, error) { return c.PatchRecord(context.Background(), record) },
+		"PatchRecordByRRID": func(c *Client) (Record, error) { return c.PatchRecordByRRID(context.Background(), 1, record) },
+	}
+
+	for bodyName, body := range bodies {
+		for callName, call := range calls {
+			body, call := body, call
+			t.Run(callName+"/"+bodyName, func(t *testing.T) {
+				client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+					_, _ = io.WriteString(w, body)
+				})
+				rec, err := call(client)
+				require.ErrorIs(t, err, ErrIncompleteResponse)
+				assert.Equal(t, Record{}, rec)
+			})
+		}
+	}
+}
+
+// The API key must never follow a redirect to another host.
+func TestRedirectIsNotFollowed(t *testing.T) {
+	var leakedKey string
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		leakedKey = r.Header.Get("x-api-key")
+		_, _ = io.WriteString(w, `{"success":true,"code":0,"response":[]}`)
+	}))
+	defer other.Close()
+
+	for _, status := range []int{http.StatusMovedPermanently, http.StatusFound, http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		status := status
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			leakedKey = ""
+			client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, other.URL+r.URL.Path, status)
+			})
+
+			_, err := client.ListDNSZones(context.Background())
+			require.Error(t, err)
+			assert.Equal(t, status, StatusCode(err))
+			assert.Empty(t, leakedKey, "the redirect target must not be contacted")
+		})
+	}
+}
+
+// The default HTTP client and a nil client get the same protection.
+func TestRedirectIsNotFollowedWithoutOwnClient(t *testing.T) {
+	contacted := false
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		contacted = true
+	}))
+	defer other.Close()
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL, http.StatusFound)
+	}))
+	defer origin.Close()
+
+	clients := map[string]*Client{
+		"nil client":       {BaseURL: origin.URL, APIKey: "test-key"},
+		"plain own client": NewClient("test-key", WithBaseURL(origin.URL), WithHTTPClient(&http.Client{})),
+	}
+	for name, client := range clients {
+		client := client
+		t.Run(name, func(t *testing.T) {
+			_, err := client.ListDNSZones(context.Background())
+			require.Error(t, err)
+			assert.Equal(t, http.StatusFound, StatusCode(err))
+		})
+	}
+	assert.False(t, contacted)
+	assert.Nil(t, http.DefaultClient.CheckRedirect, "the shared default client must stay untouched")
+}
+
+// A caller that sets a redirect policy of its own keeps it.
+func TestOwnRedirectPolicyIsKept(t *testing.T) {
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"success":true,"code":0,"response":[]}`)
+	}))
+	defer other.Close()
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL+r.URL.Path, http.StatusFound)
+	}))
+	defer origin.Close()
+
+	followed := 0
+	own := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
+		followed++
+		return nil
+	}}
+	client := NewClient("test-key", WithBaseURL(origin.URL), WithHTTPClient(own))
+
+	_, err := client.ListDNSZones(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, 1, followed)
+}
+
+func TestResponseBodyIsCapped(t *testing.T) {
+	previous := maxResponseBytes
+	maxResponseBytes = 64
+	t.Cleanup(func() { maxResponseBytes = previous })
+
+	padding := make([]byte, 200)
+	for i := range padding {
+		padding[i] = ' '
+	}
+	client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(padding)
+		_, _ = io.WriteString(w, `{"success":true,"code":0,"response":[]}`)
+	})
+
+	_, err := client.ListDNSZones(context.Background())
+	require.ErrorIs(t, err, ErrResponseTooLarge)
+
+	// An answer at the cap is still read in full.
+	exact := `{"success":true,"code":0,"response":[]}`
+	maxResponseBytes = int64(len(exact))
+	client = newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, exact)
+	})
+	_, err = client.ListDNSZones(context.Background())
+	require.NoError(t, err)
 }
