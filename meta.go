@@ -10,11 +10,9 @@ import (
 // API permissions that at least one v1 operation requires. A key created before
 // RBAC (TokenInfo.Permissions == nil) holds all of them.
 //
-// The RBAC vocabulary is larger than this (it also covers email, WordPress,
-// SEO, hosting writes and the account/billing/team/security surfaces), but no
-// operation in this API needs any of those, so they are deliberately not
-// exported: asking for one in Client.CheckPermissions would fail a deployment
-// over a permission that could never have caused a denial here.
+// A key can hold further permissions. They are not listed, because no operation
+// of this API requires them: asking for one in Client.CheckPermissions would
+// fail a deployment over a permission that could never cause a denial here.
 const (
 	PermissionDomainRead  = "domain:read"
 	PermissionDomainWrite = "domain:write"
@@ -23,6 +21,9 @@ const (
 	PermissionTLSRead     = "tls:read"
 	PermissionTLSWrite    = "tls:write"
 	PermissionHostingRead = "hosting:read"
+	// PermissionOrderPrepare is required by PrepareOrder, which this client
+	// reaches through RequestContext only.
+	PermissionOrderPrepare = "order:prepare"
 )
 
 // TokenInfo describes the API key a request authenticated with.
@@ -32,7 +33,7 @@ const (
 // consulting it: a nil slice and an empty slice mean opposite things, and a
 // capability-scoped key has no permission list at all.
 type TokenInfo struct {
-	// KeyID is the public key id (the HASH part of the token).
+	// KeyID is the public key id (the public part of the API key).
 	KeyID string `json:"key_id"`
 	// TokenL4 holds the last 4 characters of the token, used as display id.
 	TokenL4 string `json:"token_l4"`
@@ -40,9 +41,8 @@ type TokenInfo struct {
 	// non-nil slice for an RBAC key that was granted nothing. The distinction
 	// is load-bearing; see Kind.
 	Permissions []string `json:"permissions"`
-	// Scope marks a special-purpose platform credential restricted to a fixed
-	// set of operations, e.g. ScopeACMEDNSChallenge. It is nil for ordinary
-	// customer keys.
+	// Scope is reserved, always nil. Should a key carry one, it is restricted
+	// to a fixed set of operations; see Kind.
 	Scope *string `json:"scope"`
 	// CustomerID is the regfish user id the key is scoped to.
 	CustomerID int `json:"customer_id"`
@@ -113,8 +113,8 @@ func ParseTokenInfo(data []byte) (TokenInfo, error) {
 // HasPermission reports whether the key may use the given permission. Legacy
 // keys without a permission list are treated as having full access.
 //
-// Note that HasPermission ignores Scope: a capability-scoped platform
-// credential such as an ACME DNS-01 key has no permission list, so
+// Note that HasPermission ignores Scope: a capability-scoped key has no
+// permission list, so
 // HasPermission reports true for every permission while the API refuses all but
 // a handful of operations. It also reports true for a zero TokenInfo.
 //
@@ -148,7 +148,7 @@ func (c *Client) GetTokenInfo(ctx context.Context) (TokenInfo, error) {
 }
 
 // DownloadOpenAPISpec downloads the current OpenAPI specification as YAML.
-// Every customer key may call it; an ACME credential may not.
+// Every customer key may call it.
 func (c *Client) DownloadOpenAPISpec(ctx context.Context) ([]byte, error) {
 	res, err := c.doRaw(ctx, "GET", "/openapi.yaml", nil, nil)
 	if err != nil {

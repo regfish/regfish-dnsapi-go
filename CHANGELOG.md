@@ -4,6 +4,38 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-15
+
+### Changed (read this before upgrading)
+
+- **Blocked access is its own denial.** HTTP 403 with
+  `CodeCustomerAccessBlocked` (21002) used to classify as `DenialPermission`,
+  so `IsPermissionDenied` was true and the advice was to grant a permission. It
+  is now `DenialAccessBlocked`: `IsPermissionDenied` is false, `IsPermanent`
+  stays true. Unlike a locked account, blocked access refuses reads as well.
+
+### Added
+
+- `CodeCustomerAccessBlocked`, `DenialAccessBlocked` and
+  `PermissionOrderPrepare`.
+- The contract test runs against API version 1.14.0. Since that version a
+  Domain-Guardian block is HTTP 403 with `CodeDomainGuardBlocked` on every
+  endpoint; the earlier HTTP 500 is still recognised.
+
+### Fixed
+
+- The documentation said that refused requests use up the daily budgets of
+  nameserver changes and auth codes. They do not; an issued code and a changed
+  delegation do.
+
+### Deprecated
+
+- `DNSSECCapabilities.Provider`, `DNSSECJob.RegistryName` and
+  `DNSSEC.LastRegistryName`: the API no longer sends them, the fields stay
+  empty.
+- `ScopeACMEDNSChallenge`, `CodeCloudflareImportRejected` and
+  `CodeCloudflareImportUpstream`: reserved.
+
 ## [0.5.0] - 2026-12-15
 
 ### Changed (read this before upgrading)
@@ -163,6 +195,7 @@ Still working, now delegating to the context-aware methods:
 
 Initial published client: resource-record create, read, update and delete.
 
+[0.6.0]: https://github.com/regfish/regfish-dnsapi-go/releases/tag/v0.6.0
 [0.5.0]: https://github.com/regfish/regfish-dnsapi-go/releases/tag/v0.5.0
 [0.4.0]: https://github.com/regfish/regfish-dnsapi-go/releases/tag/v0.4.0
 [0.3.0]: https://github.com/regfish/regfish-dnsapi-go/releases/tag/v0.3.0

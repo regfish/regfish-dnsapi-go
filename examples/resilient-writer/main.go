@@ -1,10 +1,10 @@
 // Command resilient-writer shows the retry loop a long-running process needs.
 //
-// It avoids three traps. The API reports a Domain-Guardian block as HTTP 500
-// on the DNS record endpoints, with the same error code as a genuinely
-// retryable fault, so a plain retry-on-5xx loop hammers a decision that cannot
-// succeed until a human confirms the change in the regfish dash. A 4xx is a
-// decision about the request and never changes on its own. And a create whose
+// It avoids three traps. Before API version 1.14.0 a Domain-Guardian block on
+// the DNS record endpoints arrived as HTTP 500, so a plain retry-on-5xx loop
+// hammers a decision that cannot succeed until a human confirms the change in
+// the regfish dash; the library recognises that shape as well. A 4xx other
+// than a 429 is a decision about the request and never changes on its own. And a create whose
 // answer was lost may have taken effect: repeated, it fails as a duplicate of
 // the record the first attempt made.
 //
@@ -119,7 +119,7 @@ func explain(err error) {
 		}
 		log.Printf("this API key is not permitted to do that: %v", err)
 	case regfishapi.DenialScope:
-		log.Printf("this is a scope-bound platform credential, not a customer key: %v", err)
+		log.Printf("this key is bound to a scope, use an ordinary API key: %v", err)
 	case regfishapi.DenialUnmappedOperation:
 		operation, _ := regfishapi.DeniedOperation(err)
 		log.Printf("regfish has no permission mapping for %q; report it", operation)
@@ -127,6 +127,8 @@ func explain(err error) {
 		log.Printf("the Domain-Guardian blocked this; confirm it in the dash or exempt this key")
 	case regfishapi.DenialQuota:
 		log.Printf("a rate limit or daily budget is exhausted: %v", err)
+	case regfishapi.DenialAccessBlocked:
+		log.Print("access to the account is blocked; contact regfish support")
 	case regfishapi.DenialAccountLocked:
 		log.Printf("the regfish account is locked for changes; contact regfish support")
 	case regfishapi.DenialUnauthenticated:

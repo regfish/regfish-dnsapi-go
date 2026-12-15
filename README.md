@@ -130,7 +130,7 @@ case regfishapi.DenialPermission:
 	}
 	log.Fatalf("this API key is not permitted to do that: %v", err)
 case regfishapi.DenialScope:
-	log.Fatal("this is a scope-bound platform credential; use a customer key")
+	log.Fatal("this key is bound to a scope; use an ordinary API key")
 case regfishapi.DenialUnmappedOperation:
 	op, _ := regfishapi.DeniedOperation(err) // server-side gap, report it
 	log.Fatalf("regfish has no permission mapping for %q", op)
@@ -140,6 +140,8 @@ case regfishapi.DenialQuota:
 	// wait: RetryAfter(err) if the API named a wait, else the UTC day
 case regfishapi.DenialAccountLocked:
 	log.Fatal("the account is locked for changes; contact regfish support")
+case regfishapi.DenialAccessBlocked:
+	log.Fatal("access to the account is blocked; contact regfish support")
 case regfishapi.DenialUnauthenticated:
 	log.Fatal("the API key was not accepted")
 }
@@ -155,14 +157,18 @@ The shorthands are `IsPermissionDenied`, `IsDomainGuardianBlocked` and
 A locked account (`CodeCustomerAccountLocked`, HTTP 403) is its own denial,
 `DenialAccountLocked`: writes are refused whatever the key holds, reads still
 work, and only regfish support can lift it. It is not a missing permission.
+Blocked access (`CodeCustomerAccessBlocked`, HTTP 403) is `DenialAccessBlocked`
+and refuses reads as well.
 
 ### Retrying
 
 Retry only what `IsRetryable` accepts: a request that got no answer, a 429
 that is not a daily budget, and an HTTP 500, 502, 503 or 504 that is not a
-Domain-Guardian block. The API reports that block as HTTP **500** on the DNS
-record and DNSSEC endpoints, where only the message text separates it from a
-genuine server fault; `IsRetryable` checks it. Every 4xx is final.
+Domain-Guardian block. Every 4xx except such a 429 is final.
+
+The API reports a Domain-Guardian block as HTTP 403 with
+`CodeDomainGuardBlocked`; versions before 1.14.0 sent HTTP 500 on the DNS record
+and DNSSEC endpoints. `IsRetryable` recognises both.
 
 ```go
 for attempt := 0; attempt < 5; attempt++ {
@@ -187,8 +193,9 @@ whose answer was lost may have taken effect:
 - **Never retry `CreateCertificate` blindly.** The order is placed with the CA
   and billed at once, the API has no idempotency key, and a second call places
   and bills a second order. Look for the order with `ListCertificates` first.
-- `RequestAuthinfoByDomain` and `PutNameserversByDomain` use up daily budgets
-  with every attempt, refused ones included.
+- `RequestAuthinfoByDomain` and `PutNameserversByDomain` have daily budgets. A
+  refused request does not count, an issued code and a changed delegation do,
+  also when the answer was lost.
 
 `IsPermanent` is the opposite, one-directional test: true means no retry can
 clear the refusal, false only "not known to be permanent".
@@ -202,7 +209,7 @@ them apart:
 | --- | --- | --- |
 | `KeyKindLegacy` | `null` | Created before RBAC, full access |
 | `KeyKindRBAC` | `[...]`, possibly `[]` | Exactly the listed permissions; `[]` means none |
-| `KeyKindCapability` | `null`, plus a `scope` | Platform credential (e.g. ACME DNS-01), limited to a fixed set of operations whatever its permissions |
+| `KeyKindCapability` | `null`, plus a `scope` | Reserved: limited to a fixed set of operations whatever its permissions |
 
 `null` and `[]` mean opposite things, and a capability-scoped key looks like a
 legacy key if you only read `Permissions`. Use `Permits`, which returns a
@@ -253,18 +260,17 @@ decode to a nil slice and read as a legacy key with full access.
 
 ## Coverage
 
-39 of the 48 operations of API version 1.12.0 are implemented. Not yet covered:
+39 of the 47 operations of API version 1.14.0 are implemented. Not yet covered:
 `CheckDomainAvailability`, `PrepareOrder`, `SearchHelp`, the DNS return from
 external nameservers (`GetDnsReturnByDomain`, `StartDnsReturnByDomain`,
-`UpdateDnsReturnByDomain`, `CancelDnsReturnByDomain`),
-`ImportCloudflareZoneByDomain` and `ListWebForwardsByDomain`; `RequestContext`
-reaches them meanwhile. Every method takes a `context.Context` as its first
+`UpdateDnsReturnByDomain`, `CancelDnsReturnByDomain`) and
+`ListWebForwardsByDomain`; `RequestContext` reaches them meanwhile. Every method takes a `context.Context` as its first
 argument.
 
 The **Permission** column is what to pass to `CheckPermissions`. It is
 documentation, not enforcement: the library never consults it, so it cannot
 cause a request to be refused. It mirrors the server's mapping as of API
-version 1.12.0; `/meta/token` and the dash are authoritative. Note
+version 1.14.0; `/meta/token` and the dash are authoritative. Note
 that read and write do not split the way the method names suggest:
 `DownloadCertificate` needs `tls:read`, and every hosting method needs
 `hosting:read`.
@@ -279,7 +285,7 @@ case (`ListRecordsByDomain` → `GetRecordsByDomain`).
 | --- | --- | --- | --- |
 | `GetTokenInfo` | `GET /meta/token` | `GetTokenInfo` | any valid key |
 | `CheckPermissions` | `GET /meta/token` | `GetTokenInfo` | any valid key |
-| `DownloadOpenAPISpec` | `GET /openapi.yaml` | `DownloadOpenAPISpec` | any customer key (not ACME) |
+| `DownloadOpenAPISpec` | `GET /openapi.yaml` | `DownloadOpenAPISpec` | any customer key |
 
 ### Domains
 

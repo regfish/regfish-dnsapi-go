@@ -133,11 +133,8 @@ func NewClient(apiKey string, opts ...Option) *Client {
 		BaseURL: DefaultBaseURL,
 		APIKey:  apiKey,
 		// The v0 client had no timeout at all, which lets a stalled connection
-		// hang forever. 60s rather than the usual 30s because several
-		// operations fan out to upstream providers: listing certificates
-		// queries the CA once per certificate, and the authinfo and DNSSEC
-		// endpoints wait on registry round trips. Use WithHTTPClient for full
-		// control.
+		// hang forever. 60s rather than the usual 30s because some operations
+		// wait on registries and the CA. Use WithHTTPClient for full control.
 		Client:    &http.Client{Timeout: 60 * time.Second},
 		userAgent: DefaultUserAgent,
 	}
@@ -216,7 +213,7 @@ func (e *APIError) Error() string {
 	return b.String()
 }
 
-// regfish API error codes, as of API version 1.12.0.
+// regfish API error codes, as of API version 1.14.0.
 const (
 	CodeSuccess = 0
 	CodeFailed  = 1
@@ -234,8 +231,10 @@ const (
 	CodeDomainAvailabilityRateLimited = 18010
 	CodeDNSReturnNotPossible          = 18011
 	CodeDNSReturnRateLimited          = 18012
-	CodeCloudflareImportRejected      = 18013
-	CodeCloudflareImportUpstream      = 18014
+	// Deprecated: reserved.
+	CodeCloudflareImportRejected = 18013
+	// Deprecated: reserved.
+	CodeCloudflareImportUpstream = 18014
 
 	// Hosting
 	CodeHostingPackageNotFound = 19001
@@ -249,6 +248,9 @@ const (
 	// CodeCustomerAccountLocked means the account is locked: write requests
 	// are refused, reads still work. Only regfish support can lift it.
 	CodeCustomerAccountLocked = 21001
+	// CodeCustomerAccessBlocked means access to the account is blocked: every
+	// request is refused, reads included. Only regfish support can lift it.
+	CodeCustomerAccessBlocked = 21002
 
 	// Prepared orders
 	CodeOrderNothingOrderable   = 22001
@@ -290,8 +292,8 @@ const (
 	CodeTLSCertificateProductLimit     = 16009
 	CodeTLSCertificateCSRNameMismatch  = 16010
 	// CodeTLSCertificateRateLimited is the daily budget of certificate
-	// orders. API version 1.12.0 sends it, like 16008 to 16010, with HTTP 500
-	// instead of 429 and 400; DenialOf and IsRetryable go by the code.
+	// orders. Before API version 1.12.1 it arrived as HTTP 500 instead of 429;
+	// DenialOf and IsRetryable go by the code.
 	CodeTLSCertificateRateLimited = 16011
 )
 
@@ -333,7 +335,7 @@ func IsUnauthorized(err error) bool { return StatusCode(err) == http.StatusUnaut
 //
 // It is a transport-level predicate. Prefer IsPermissionDenied, which is true
 // for the authorization denials specifically, and IsDomainGuardianBlocked,
-// which also catches the guardian block the API serves as HTTP 500.
+// which also recognises the guardian block of API versions before 1.14.0.
 func IsForbidden(err error) bool { return StatusCode(err) == http.StatusForbidden }
 
 // IsRateLimited reports whether err is an *APIError with HTTP status 429.
@@ -341,9 +343,7 @@ func IsForbidden(err error) bool { return StatusCode(err) == http.StatusForbidde
 // Several limits share the status. The nameserver-change, auth-code and
 // certificate-order budgets reset on the UTC calendar day and carry their own
 // Code; the throttle on failed sign-ins sends a Retry-After header (see
-// RetryAfter); the ACME limiter counts per minute and per day with CodeFailed.
-// The certificate-order budget arrives as HTTP 500 in API version 1.12.0, so
-// IsRateLimited misses it; DenialOf recognises it by its code.
+// RetryAfter). DenialOf recognises a budget by its code as well.
 func IsRateLimited(err error) bool { return StatusCode(err) == http.StatusTooManyRequests }
 
 // dailyBudgetCodes are the limits that reset on the UTC calendar day. A retry
@@ -357,8 +357,9 @@ var dailyBudgetCodes = map[int]bool{
 // IsRetryable reports whether err is a transient failure that the same request
 // may overcome when it is sent again after a pause: a transport error that got
 // no answer, a 429 that is not a daily budget, or an HTTP 500, 502, 503 or 504
-// that is not a Domain-Guardian block. Every other answer, every 4xx included,
-// is a decision about the request, and repeating it changes nothing.
+// that is not a Domain-Guardian block. Every other answer, every 4xx except
+// such a 429 included, is a decision about the request, and repeating it
+// changes nothing.
 //
 // IsRetryable does not say that repeating the request is safe. A create or an
 // order whose answer was lost may have taken effect: a repeated AddRecord then

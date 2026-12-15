@@ -173,11 +173,10 @@ type nameserversUpdateRequest struct {
 //
 // The change is subject to the Domain-Guardian (403), the domain's status, its
 // plan and nameserver-change fees (409), and daily limits of 5 changes per
-// domain and 50 per account (429, CodeNameserverRateLimited). An attempt counts
-// against the limits before those checks run, so a refused attempt and one
-// that changes nothing use up the budget as well: read the current state with
-// GetNameserversByDomain first. The answer shows the delegation regfish
-// stored, not a confirmation by the registry.
+// domain and 50 per account (429, CodeNameserverRateLimited). Only a change of
+// the delegation counts against the limits; a refused request and one that
+// changes nothing do not. The answer shows the delegation regfish stored, not
+// a confirmation by the registry.
 func (c *Client) PutNameserversByDomain(ctx context.Context, domain string, vanitySetID *int) (Nameservers, error) {
 	var out Nameservers
 	body := nameserversUpdateRequest{VanitySetID: vanitySetID}

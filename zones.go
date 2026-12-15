@@ -53,8 +53,7 @@ type ZoneCounts struct {
 type ZoneRecord struct {
 	ID int `json:"id"`
 	// Name is fully qualified and ends with a period, the zone apex included
-	// ("example.com."). The OpenAPI description promises "@" for the apex,
-	// but the API does not send it.
+	// ("example.com.").
 	Name     string `json:"name"`
 	Type     string `json:"type"`
 	Data     string `json:"data"`

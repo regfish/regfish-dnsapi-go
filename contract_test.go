@@ -11,8 +11,9 @@ import (
 )
 
 // The contract tests hold the client against testdata/openapi.yaml, a copy of
-// the specification the API serves (DownloadOpenAPISpec). Refresh the copy
-// when the API changes, and the tests name what the client misses.
+// the specification the API serves (DownloadOpenAPISpec), version 1.14.0.
+// Refresh the copy when the API changes, and the tests name what the client
+// misses.
 
 // specOperations maps every operationId of the specification to the method
 // that implements it. An empty value marks an operation the client does not
@@ -58,15 +59,14 @@ var specOperations = map[string]string{
 	"GetOrganizationByID":          "GetOrganizationByID",
 	"PatchOrganizationByID":        "PatchOrganizationByID",
 
-	"CheckDomainAvailability":      "",
-	"PrepareOrder":                 "",
-	"SearchHelp":                   "",
-	"GetDnsReturnByDomain":         "",
-	"StartDnsReturnByDomain":       "",
-	"UpdateDnsReturnByDomain":      "",
-	"CancelDnsReturnByDomain":      "",
-	"ImportCloudflareZoneByDomain": "",
-	"ListWebForwardsByDomain":      "",
+	"CheckDomainAvailability": "",
+	"PrepareOrder":            "",
+	"SearchHelp":              "",
+	"GetDnsReturnByDomain":    "",
+	"StartDnsReturnByDomain":  "",
+	"UpdateDnsReturnByDomain": "",
+	"CancelDnsReturnByDomain": "",
+	"ListWebForwardsByDomain": "",
 }
 
 // specSchemas maps schemas of the specification to the types that decode or

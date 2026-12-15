@@ -44,11 +44,10 @@ func TestKeyKindFromWire(t *testing.T) {
 			want:     KeyKindRBAC,
 		},
 		{
-			// The inversion the server's own security review warned about: an
-			// ACME key is RBAC=0, so its permission list is null. Reading
-			// permissions before scope would call it a full-access key.
+			// A key with a scope has no permission list. Reading permissions
+			// before scope would call it a full-access key.
 			name:     "capability-scoped key: null permissions but a scope",
-			response: `{"key_id":"kAbC","token_l4":"7f2a","permissions":null,"scope":"acme-dns-challenge","customer_id":42}`,
+			response: `{"key_id":"kAbC","token_l4":"7f2a","permissions":null,"scope":"example-scope","customer_id":42}`,
 			want:     KeyKindCapability,
 		},
 	}
@@ -92,12 +91,12 @@ func TestAbsentPermissionsFieldIsRejected(t *testing.T) {
 }
 
 func TestPermitsIsScopeAware(t *testing.T) {
-	info, err := tokenServer(t, `{"key_id":"k","permissions":null,"scope":"acme-dns-challenge","customer_id":1}`).
+	info, err := tokenServer(t, `{"key_id":"k","permissions":null,"scope":"example-scope","customer_id":1}`).
 		GetTokenInfo(context.Background())
 	require.NoError(t, err)
 
 	assert.True(t, info.IsScopeLimited())
-	assert.Equal(t, ScopeACMEDNSChallenge, info.ScopeName())
+	assert.Equal(t, "example-scope", info.ScopeName())
 	assert.False(t, info.IsLegacy(), "a scoped credential is not a legacy full-access key")
 
 	// The library cannot answer a permission question for a credential whose
@@ -143,11 +142,11 @@ func TestCheckPermissionsLeavesNonRBACKeysUndiagnosed(t *testing.T) {
 	})
 
 	t.Run("scoped credential is undetermined, not broken and not fine", func(t *testing.T) {
-		report, err := tokenServer(t, `{"key_id":"k","permissions":null,"scope":"acme-dns-challenge","customer_id":1}`).
+		report, err := tokenServer(t, `{"key_id":"k","permissions":null,"scope":"example-scope","customer_id":1}`).
 			CheckPermissions(context.Background(), PermissionDNSWrite)
 		require.NoError(t, err)
 		assert.Equal(t, KeyKindCapability, report.Kind)
-		assert.Empty(t, report.Missing, "an ACME key is not diagnosed as lacking a permission it never had")
+		assert.Empty(t, report.Missing, "a scoped key is not diagnosed as lacking a permission it never had")
 		assert.Equal(t, []string{PermissionDNSWrite}, report.Undetermined)
 		// A Missing-only gate would wave this key through even though it can
 		// call almost nothing.
@@ -156,17 +155,16 @@ func TestCheckPermissionsLeavesNonRBACKeysUndiagnosed(t *testing.T) {
 	})
 }
 
-// A key can carry a scope AND a permission list: the two server columns are
-// independent. An absent permission is then still a firm answer, and swallowing
+// A key can carry a scope AND a permission list. An absent permission is then still a firm answer, and swallowing
 // it would report a broken key as healthy.
 func TestScopedKeyWithPermissionListStillReportsMissing(t *testing.T) {
-	client := tokenServer(t, `{"key_id":"kAbC","permissions":["dns:read"],"scope":"acme-dns-challenge","customer_id":42}`)
+	client := tokenServer(t, `{"key_id":"kAbC","permissions":["dns:read"],"scope":"example-scope","customer_id":42}`)
 
 	info, err := client.GetTokenInfo(context.Background())
 	require.NoError(t, err)
 	assert.Equal(t, KeyKindCapability, info.Kind())
 
-	// Not in the list: the server's RBAC gate will refuse it whatever the scope.
+	// Not in the list: the API's permission check will refuse it whatever the scope.
 	assert.Equal(t, DecisionDenied, info.Permits(PermissionDNSWrite))
 	// In the list, but the scope gate is a second hurdle permissions cannot
 	// describe.
@@ -277,7 +275,7 @@ func TestClientNeverRefusesLocally(t *testing.T) {
 
 func TestTokenInfoRoundTripsThroughJSON(t *testing.T) {
 	// The custom UnmarshalJSON must not drop any field.
-	const raw = `{"key_id":"kAbC","token_l4":"7f2a","permissions":["dns:read"],"scope":"acme-dns-challenge","customer_id":42}`
+	const raw = `{"key_id":"kAbC","token_l4":"7f2a","permissions":["dns:read"],"scope":"example-scope","customer_id":42}`
 	var info TokenInfo
 	require.NoError(t, json.Unmarshal([]byte(raw), &info))
 
@@ -285,7 +283,7 @@ func TestTokenInfoRoundTripsThroughJSON(t *testing.T) {
 	assert.Equal(t, "7f2a", info.TokenL4)
 	assert.Equal(t, []string{"dns:read"}, info.Permissions)
 	require.NotNil(t, info.Scope)
-	assert.Equal(t, ScopeACMEDNSChallenge, *info.Scope)
+	assert.Equal(t, "example-scope", *info.Scope)
 	assert.Equal(t, 42, info.CustomerID)
 }
 

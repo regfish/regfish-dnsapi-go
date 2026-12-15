@@ -26,8 +26,7 @@ func errFor(t *testing.T, status int, body string) error {
 	return err
 }
 
-// The wire shapes below are transcribed from the API source; the file:line
-// references are where each one is emitted.
+// Response shapes the classifier must recognise.
 func TestDenialOfEveryWireShape(t *testing.T) {
 	const guardianText = "Blocked by Domain Guardian: this action requires an interactive 2FA confirmation. " +
 		"Exempt this API key on the domain protection page (Schutz) to allow API writes."
@@ -39,49 +38,67 @@ func TestDenialOfEveryWireShape(t *testing.T) {
 		want   Denial
 	}{
 		{
-			name:   "missing or invalid key (middleware.ts:13)",
+			name:   "missing or invalid key",
 			status: http.StatusUnauthorized,
 			body:   `{"success":false,"message":"Unauthorized"}`,
 			want:   DenialUnauthenticated,
 		},
 		{
-			name:   "ACME scope refusal (routes.ts:103)",
+			name:   "scope refusal",
 			status: http.StatusForbidden,
-			body:   `{"success":false,"message":"ACME credential is not permitted to call 'ListDomains'."}`,
+			body:   `{"success":false,"message":"Scoped credential is not permitted to call 'ListDomains'."}`,
 			want:   DenialScope,
 		},
 		{
-			name:   "RBAC missing permission (routes.ts:119)",
+			name:   "RBAC missing permission",
 			status: http.StatusForbidden,
 			body:   `{"success":false,"message":"API key lacks permission 'dns:write'."}`,
 			want:   DenialPermission,
 		},
 		{
-			name:   "RBAC unmapped operation (routes.ts:120)",
+			name:   "RBAC unmapped operation",
 			status: http.StatusForbidden,
 			body:   `{"success":false,"message":"API key is not permitted to call 'SomeNewOperation'."}`,
 			want:   DenialUnmappedOperation,
 		},
 		{
-			name:   "guardian on nameservers (domains.ts:312)",
+			name:   "guardian on nameservers",
 			status: http.StatusForbidden,
 			body:   `{"success":false,"code":18002,"message":"Domain-Guardian is active for nameserver changes on this domain. Please confirm the change in the regfish dash."}`,
 			want:   DenialGuardian,
 		},
 		{
-			name:   "guardian on auth code (domains.ts:416)",
+			name:   "guardian on auth code",
 			status: http.StatusForbidden,
 			body:   `{"success":false,"code":18002,"message":"Domain-Guardian is active for auth-code requests on this domain. Please confirm in the regfish dash."}`,
 			want:   DenialGuardian,
 		},
 		{
-			name:   "guardian on record write, served as 500 (records.ts:178)",
+			name:   "guardian on record write",
+			status: http.StatusForbidden,
+			body:   fmt.Sprintf(`{"success":false,"code":18002,"error":%q}`, guardianText),
+			want:   DenialGuardian,
+		},
+		{
+			name:   "locked account",
+			status: http.StatusForbidden,
+			body:   `{"success":false,"code":21001,"error":"Account locked: write access is suspended."}`,
+			want:   DenialAccountLocked,
+		},
+		{
+			name:   "blocked access",
+			status: http.StatusForbidden,
+			body:   `{"success":false,"code":21002,"error":"Access suspended. Please contact support."}`,
+			want:   DenialAccessBlocked,
+		},
+		{
+			name:   "guardian on record write, API before 1.14.0",
 			status: http.StatusInternalServerError,
 			body:   fmt.Sprintf(`{"success":false,"code":1,"error":%q}`, guardianText),
 			want:   DenialGuardian,
 		},
 		{
-			name:   "guardian on DNSSEC, served as 500 (dnssec.ts:130)",
+			name:   "guardian on DNSSEC, API before 1.14.0",
 			status: http.StatusInternalServerError,
 			body:   fmt.Sprintf(`{"success":false,"code":1,"error":%q}`, guardianText),
 			want:   DenialGuardian,
@@ -90,57 +107,43 @@ func TestDenialOfEveryWireShape(t *testing.T) {
 			// Same status and same code as the guardian block above. Only the
 			// prose separates them, and getting this wrong means either
 			// retrying a permanent denial or giving up on a transient fault.
-			name:   "genuine internal failure, same status and code (records.ts:223)",
+			name:   "genuine internal failure, same status and code",
 			status: http.StatusInternalServerError,
 			body:   `{"success":false,"code":1,"error":"Could not update record"}`,
 			want:   DenialNone,
 		},
 		{
-			name:   "daily auth-code budget (domains.ts:435)",
+			name:   "daily auth-code budget",
 			status: http.StatusTooManyRequests,
 			body:   `{"success":false,"code":18007,"message":"Daily auth-code limit reached (3/domain, 10/account per day)."}`,
 			want:   DenialQuota,
 		},
 		{
-			name:   "daily nameserver budget (domains.ts:338)",
+			name:   "daily nameserver budget",
 			status: http.StatusTooManyRequests,
 			body:   `{"success":false,"code":18004,"message":"Daily nameserver-change limit reached for this domain (5/day)."}`,
 			want:   DenialQuota,
 		},
 		{
-			name:   "ACME 60s limiter (acme.ts:160)",
+			name:   "limiter without a code of its own",
 			status: http.StatusTooManyRequests,
 			body:   `{"success":false,"code":1,"error":"Rate limit exceeded"}`,
 			want:   DenialQuota,
 		},
 		{
-			// Shares status and code with the ACME capability refusal below, so
+			// Shares status and code with the scope refusal below, so
 			// only the prose keeps an ordinary payload error from being
 			// reported as a permanent authorization denial.
-			name:   "CNAME at apex: a payload error, not a denial (helper.ts:120)",
+			name:   "CNAME at apex: a payload error, not a denial",
 			status: http.StatusExpectationFailed,
 			body:   `{"success":false,"code":15004,"error":"CNAME cannot be the same as the domain apex. Consider using an ALIAS record instead."}`,
 			want:   DenialNone,
 		},
 		{
-			name:   "ACME credential oversteps its capability (acme.ts:164)",
+			name:   "scoped key oversteps its capability",
 			status: http.StatusExpectationFailed,
-			body:   `{"success":false,"code":15004,"error":"ACME credential may only manage TXT records"}`,
+			body:   `{"success":false,"code":15004,"error":"Scoped credential may only manage TXT records"}`,
 			want:   DenialScope,
-		},
-		{
-			name:   "ACME credential touching a foreign record (acme.ts:252)",
-			status: http.StatusExpectationFailed,
-			body:   `{"success":false,"code":15004,"error":"ACME credential may only delete its own _acme-challenge TXT records"}`,
-			want:   DenialScope,
-		},
-		{
-			// A bad challenge value is the caller's to fix, not a capability
-			// decision; it must not be classified as permanent.
-			name:   "ACME value validation (acme.ts:168)",
-			status: http.StatusExpectationFailed,
-			body:   `{"success":false,"code":15004,"error":"ACME value must be a 43-character base64url token"}`,
-			want:   DenialNone,
 		},
 		{
 			name:   "not found",
@@ -184,8 +187,7 @@ func TestGuardianAndGenericFiveHundredSeparate(t *testing.T) {
 }
 
 func TestGuardianMatchesCodeBeforeProse(t *testing.T) {
-	// Once the server emits CodeDomainGuardBlocked from records.ts and
-	// dnssec.ts too, the classifier must keep working without the prose.
+	// The code decides, the classifier does not need the prose.
 	err := errFor(t, http.StatusForbidden, `{"success":false,"code":18002,"message":"anything at all"}`)
 	assert.True(t, IsDomainGuardianBlocked(err))
 	assert.False(t, IsPermissionDenied(err), "a guardian block is not an under-scoped key")
@@ -205,7 +207,7 @@ func TestMissingPermissionExtraction(t *testing.T) {
 
 func TestDeniedOperationExtraction(t *testing.T) {
 	scope := errFor(t, http.StatusForbidden,
-		`{"success":false,"message":"ACME credential is not permitted to call 'RequestAuthinfoByDomain'."}`)
+		`{"success":false,"message":"Scoped credential is not permitted to call 'RequestAuthinfoByDomain'."}`)
 	op, ok := DeniedOperation(scope)
 	require.True(t, ok)
 	assert.Equal(t, "RequestAuthinfoByDomain", op)
@@ -224,7 +226,7 @@ func TestDeniedOperationExtraction(t *testing.T) {
 // remedies.
 func TestScopeAndUnmappedDoNotCrossMatch(t *testing.T) {
 	scope := errFor(t, http.StatusForbidden,
-		`{"success":false,"message":"ACME credential is not permitted to call 'ListDomains'."}`)
+		`{"success":false,"message":"Scoped credential is not permitted to call 'ListDomains'."}`)
 	unmapped := errFor(t, http.StatusForbidden,
 		`{"success":false,"message":"API key is not permitted to call 'ListDomains'."}`)
 
@@ -289,8 +291,8 @@ func TestReasonReadsBothFields(t *testing.T) {
 	require.ErrorAs(t, viaMessage, &e)
 	assert.Equal(t, "Domain-Guardian is active.", e.Reason())
 
-	// The only response that populates both is the malformed-JSON handler
-	// (middleware.ts:54): the diagnosis is in "error", the follow-up
+	// The only response that populates both is the one to malformed JSON: the
+	// diagnosis is in "error", the follow-up
 	// instruction in "message". Reading them the other way round would render
 	// "Please check your request and try again.: Invalid JSON payload
 	// received.", as if the instruction had caused the error.
@@ -308,10 +310,25 @@ func TestDenialStrings(t *testing.T) {
 		DenialPermission:        "permission",
 		DenialScope:             "scope",
 		DenialUnmappedOperation: "unmapped-operation",
+		DenialAccountLocked:     "account-locked",
+		DenialAccessBlocked:     "access-blocked",
 		DenialGuardian:          "domain-guardian",
 		DenialQuota:             "quota",
 	} {
 		assert.Equal(t, want, d.String())
 	}
 	assert.Equal(t, "none", Denial(99).String(), "an unknown value must not read as a denial")
+}
+
+// The phrases of a scope refusal count only right after the name of the scope.
+func TestScopeRefusalIsAnchored(t *testing.T) {
+	quoted := errFor(t, http.StatusExpectationFailed,
+		`{"success":false,"code":15004,"error":"TXT value rejected: this credential may only be read"}`)
+	assert.Equal(t, DenialNone, DenialOf(quoted))
+
+	prose := errFor(t, http.StatusForbidden,
+		`{"success":false,"message":"The used credential is not permitted to call 'ListDomains'."}`)
+	assert.Equal(t, DenialPermission, DenialOf(prose), "an unknown 403 stays an authorization denial")
+	_, ok := DeniedOperation(prose)
+	assert.False(t, ok)
 }
