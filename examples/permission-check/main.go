@@ -33,14 +33,14 @@ func main() {
 	fmt.Printf("key %s (…%s), customer %d\n", info.KeyID, info.TokenL4, info.CustomerID)
 	switch info.Kind() {
 	case regfishapi.KeyKindLegacy:
-		fmt.Println("kind: legacy — predates RBAC, holds every permission")
+		fmt.Println("kind: legacy (predates RBAC, holds every permission)")
 	case regfishapi.KeyKindRBAC:
-		fmt.Printf("kind: RBAC — granted %v\n", info.Permissions)
+		fmt.Printf("kind: RBAC, granted %v\n", info.Permissions)
 	case regfishapi.KeyKindCapability:
 		// A scope-bound credential carries no permission list, so permission
 		// questions cannot be answered for it. Reading Permissions directly
 		// would make it look like a legacy full-access key.
-		fmt.Printf("kind: capability-scoped (%s) — limited to a fixed set of operations\n",
+		fmt.Printf("kind: capability-scoped (%s), limited to a fixed set of operations\n",
 			info.ScopeName())
 	default:
 		fmt.Println("kind: unknown")
@@ -59,7 +59,7 @@ func main() {
 	if !report.Satisfied() {
 		// Gate on Satisfied, not on len(Missing): a scope-bound key has nothing
 		// missing and still cannot do the work.
-		log.Fatal("this key is not sufficient — fix it before deploying")
+		log.Fatal("this key is not sufficient; fix it before deploying")
 	}
 	fmt.Println("key looks sufficient (the API remains the only authority)")
 }

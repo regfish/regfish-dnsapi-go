@@ -1,6 +1,6 @@
 // Package regfishapi is a Go client for the regfish DNS & TLS API (v1).
 //
-// The API is documented at https://regfish.de/docs; the machine readable
+// The API is documented at https://docs.regfish.com; the machine readable
 // contract can be fetched with Client.DownloadOpenAPISpec.
 //
 // All API calls authenticate with an API key ("x-api-key" header) that is
@@ -14,8 +14,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -46,6 +48,17 @@ var ErrIncompleteResponse = errors.New("regfish: successful response carried no 
 // client is willing to read.
 var ErrResponseTooLarge = errors.New("regfish: response body too large")
 
+// ErrInvalidEndpoint is returned by RequestContext for an endpoint that does
+// not start with "/". The endpoint is appended to the base URL as it is, so
+// "@other.example/x" would turn the host of the request into other.example and
+// send the API key there.
+var ErrInvalidEndpoint = errors.New("regfish: endpoint must start with \"/\"")
+
+// defaultHTTPClient serves a Client that was not created by NewClient and has
+// no HTTP client of its own. It carries the same timeout NewClient sets, so a
+// zero Client never waits forever.
+var defaultHTTPClient = &http.Client{Timeout: 60 * time.Second}
+
 // refuseRedirect is the redirect policy applied to every HTTP client that does
 // not bring its own. The API never redirects. Following one would hand the
 // "x-api-key" header to whatever host the redirect names, because net/http
@@ -54,12 +67,36 @@ func refuseRedirect(*http.Request, []*http.Request) error { return http.ErrUseLa
 
 // Client struct holds the API client configuration
 // including the base URL and the API key for authentication.
+//
+// A Client is safe for concurrent use. Do not change its fields once it is in
+// use. Printing a Client with the fmt verbs shows the key only as its last
+// four characters.
 type Client struct {
 	BaseURL string
 	APIKey  string
 	Client  *http.Client
 
 	userAgent string
+}
+
+// String describes the client without disclosing its API key.
+func (c Client) String() string {
+	return fmt.Sprintf("regfishapi.Client{BaseURL: %q, APIKey: %q}", c.BaseURL, redactKey(c.APIKey))
+}
+
+// GoString is used by %#v; it hides the API key as String does.
+func (c Client) GoString() string { return c.String() }
+
+// redactKey keeps the last four characters of a key, the part the dash shows
+// to identify it.
+func redactKey(key string) string {
+	if len(key) <= 4 {
+		if key == "" {
+			return ""
+		}
+		return "****"
+	}
+	return "****" + key[len(key)-4:]
 }
 
 // Option customizes a Client created by NewClient.
@@ -97,7 +134,7 @@ func NewClient(apiKey string, opts ...Option) *Client {
 		APIKey:  apiKey,
 		// The v0 client had no timeout at all, which lets a stalled connection
 		// hang forever. 60s rather than the usual 30s because several
-		// operations fan out to upstream providers — listing certificates
+		// operations fan out to upstream providers: listing certificates
 		// queries the CA once per certificate, and the authinfo and DNSSEC
 		// endpoints wait on registry round trips. Use WithHTTPClient for full
 		// control.
@@ -127,6 +164,44 @@ type APIError struct {
 	// Body is the raw response body, useful when the error was not a JSON
 	// envelope (e.g. a proxy error page).
 	Body []byte
+	// Header holds the response headers, for example Retry-After; see
+	// RetryAfter.
+	Header http.Header
+}
+
+// RetryAfter returns how long the API asked the caller to wait before the next
+// attempt, taken from the Retry-After header, and reports whether it sent one.
+// The API sends it with the HTTP 429 of its throttle on failed sign-ins; the
+// daily budgets carry none.
+func (e *APIError) RetryAfter() (time.Duration, bool) {
+	if e == nil || e.Header == nil {
+		return 0, false
+	}
+	value := strings.TrimSpace(e.Header.Get("Retry-After"))
+	if value == "" {
+		return 0, false
+	}
+	if seconds, err := strconv.Atoi(value); err == nil && seconds >= 0 {
+		return time.Duration(seconds) * time.Second, true
+	}
+	if at, err := http.ParseTime(value); err == nil {
+		wait := time.Until(at)
+		if wait < 0 {
+			wait = 0
+		}
+		return wait, true
+	}
+	return 0, false
+}
+
+// RetryAfter returns the wait the API asked for with err, if err is an
+// *APIError that carries a Retry-After header.
+func RetryAfter(err error) (time.Duration, bool) {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		return 0, false
+	}
+	return apiErr.RetryAfter()
 }
 
 func (e *APIError) Error() string {
@@ -141,22 +216,43 @@ func (e *APIError) Error() string {
 	return b.String()
 }
 
-// regfish API error codes, mirroring server/api/errors.ts.
+// regfish API error codes, as of API version 1.12.0.
 const (
 	CodeSuccess = 0
 	CodeFailed  = 1
 
 	// Domains
-	CodeDomainNotFound             = 18001
-	CodeDomainGuardBlocked         = 18002
-	CodeNameserverChangeNotAllowed = 18003
-	CodeNameserverRateLimited      = 18004
-	CodeAuthinfoUnavailable        = 18005
-	CodeVanitySetNotFound          = 18006
-	CodeAuthinfoRateLimited        = 18007
+	CodeDomainNotFound                = 18001
+	CodeDomainGuardBlocked            = 18002
+	CodeNameserverChangeNotAllowed    = 18003
+	CodeNameserverRateLimited         = 18004
+	CodeAuthinfoUnavailable           = 18005
+	CodeVanitySetNotFound             = 18006
+	CodeAuthinfoRateLimited           = 18007
+	CodeDomainNameInvalid             = 18008
+	CodeDomainAvailabilityUnavailable = 18009
+	CodeDomainAvailabilityRateLimited = 18010
+	CodeDNSReturnNotPossible          = 18011
+	CodeDNSReturnRateLimited          = 18012
+	CodeCloudflareImportRejected      = 18013
+	CodeCloudflareImportUpstream      = 18014
 
 	// Hosting
 	CodeHostingPackageNotFound = 19001
+
+	// Help assistant
+	CodeAssistantRateLimited = 20001
+	CodeAssistantBusy        = 20002
+	CodeAssistantUnavailable = 20003
+	CodeAssistantForbidden   = 20004
+
+	// CodeCustomerAccountLocked means the account is locked: write requests
+	// are refused, reads still work. Only regfish support can lift it.
+	CodeCustomerAccountLocked = 21001
+
+	// Prepared orders
+	CodeOrderNothingOrderable   = 22001
+	CodeOrderPrepareRateLimited = 22002
 
 	// Zones
 	CodeZoneNotFound = 13001
@@ -170,7 +266,9 @@ const (
 	CodeResourceRecordAlreadyExists = 15003
 	CodeResourceRecordNotAllowed    = 15004
 
-	// DNSSEC
+	// DNSSEC. The API currently does not send CodeDNSSECInvalidMode (an
+	// invalid mode fails schema validation) nor CodeDNSSECJobPending (a job in
+	// progress is reported as CodeDNSSECForbiddenForState).
 	CodeDNSSECDomainNotFound     = 17001
 	CodeDNSSECUnsupported        = 17002
 	CodeDNSSECInvalidMode        = 17003
@@ -188,6 +286,13 @@ const (
 	CodeTLSCertificateInvalidCSR       = 16005
 	CodeTLSCertificateDownloadNotReady = 16006
 	CodeTLSOrganizationNotFound        = 16007
+	CodeTLSCertificateNameInvalid      = 16008
+	CodeTLSCertificateProductLimit     = 16009
+	CodeTLSCertificateCSRNameMismatch  = 16010
+	// CodeTLSCertificateRateLimited is the daily budget of certificate
+	// orders. API version 1.12.0 sends it, like 16008 to 16010, with HTTP 500
+	// instead of 429 and 400; DenialOf and IsRetryable go by the code.
+	CodeTLSCertificateRateLimited = 16011
 )
 
 // ErrorCode returns the regfish error code of err, or 0 if err is not an
@@ -215,7 +320,7 @@ func StatusCode(err error) int {
 // The API renders a reference to another customer's domain, record or zone as
 // not-found rather than forbidden, deliberately, so that it cannot be used to
 // probe for the existence of other tenants' objects. A 404 therefore means
-// "not found, or not reachable with this key" — never assert from it that the
+// "not found, or not reachable with this key"; never assert from it that the
 // object does not exist.
 func IsNotFound(err error) bool { return StatusCode(err) == http.StatusNotFound }
 
@@ -233,10 +338,59 @@ func IsForbidden(err error) bool { return StatusCode(err) == http.StatusForbidde
 
 // IsRateLimited reports whether err is an *APIError with HTTP status 429.
 //
-// The API sends no Retry-After header. The nameserver and auth-code budgets
-// reset on the UTC calendar day, the ACME limiter over a 60 second window; the
-// Code field tells them apart.
+// Several limits share the status. The nameserver-change, auth-code and
+// certificate-order budgets reset on the UTC calendar day and carry their own
+// Code; the throttle on failed sign-ins sends a Retry-After header (see
+// RetryAfter); the ACME limiter counts per minute and per day with CodeFailed.
+// The certificate-order budget arrives as HTTP 500 in API version 1.12.0, so
+// IsRateLimited misses it; DenialOf recognises it by its code.
 func IsRateLimited(err error) bool { return StatusCode(err) == http.StatusTooManyRequests }
+
+// dailyBudgetCodes are the limits that reset on the UTC calendar day. A retry
+// within seconds cannot clear them.
+var dailyBudgetCodes = map[int]bool{
+	CodeNameserverRateLimited:     true,
+	CodeAuthinfoRateLimited:       true,
+	CodeTLSCertificateRateLimited: true,
+}
+
+// IsRetryable reports whether err is a transient failure that the same request
+// may overcome when it is sent again after a pause: a transport error that got
+// no answer, a 429 that is not a daily budget, or an HTTP 500, 502, 503 or 504
+// that is not a Domain-Guardian block. Every other answer, every 4xx included,
+// is a decision about the request, and repeating it changes nothing.
+//
+// IsRetryable does not say that repeating the request is safe. A create or an
+// order whose answer was lost may have taken effect: a repeated AddRecord then
+// fails with CodeResourceRecordAlreadyExists, a repeated CreateCertificate
+// places and bills a second order. See the notes on those methods.
+func IsRetryable(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		// Only a failed round trip is worth repeating, not a refused
+		// endpoint, an oversized or incomplete answer or a decoding error.
+		var urlErr *url.Error
+		return errors.As(err, &urlErr)
+	}
+	if dailyBudgetCodes[apiErr.Code] {
+		return false
+	}
+	switch DenialOf(err) {
+	case DenialNone, DenialQuota:
+	default:
+		return false
+	}
+	switch apiErr.StatusCode {
+	case http.StatusTooManyRequests, http.StatusInternalServerError, http.StatusBadGateway,
+		http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
 
 // envelope is the response envelope every JSON endpoint of the API wraps its
 // payload in.
@@ -254,6 +408,7 @@ type rawResponse struct {
 	Body        []byte
 	ContentType string
 	Filename    string
+	Header      http.Header
 }
 
 // Request helper for making HTTP requests.
@@ -265,6 +420,12 @@ func (c *Client) Request(method, endpoint string, body interface{}, headers map[
 
 // RequestContext performs a raw request against the API and returns the
 // response body. Non-2xx responses are returned as *APIError.
+//
+// endpoint is the path below the base URL and must start with "/"; anything
+// else fails with ErrInvalidEndpoint. It is used as given, so escape values
+// taken from elsewhere, for example with url.PathEscape. Unlike the typed
+// methods, RequestContext returns a body with "success": false as it is,
+// without turning it into an error.
 func (c *Client) RequestContext(ctx context.Context, method, endpoint string, body interface{}, headers map[string]string) ([]byte, error) {
 	res, err := c.doRaw(ctx, method, endpoint, body, headers)
 	if err != nil {
@@ -281,6 +442,9 @@ func (c *Client) doRaw(ctx context.Context, method, endpoint string, body interf
 	baseURL := c.BaseURL
 	if baseURL == "" {
 		baseURL = DefaultBaseURL
+	}
+	if !strings.HasPrefix(endpoint, "/") {
+		return nil, fmt.Errorf("%w: %q", ErrInvalidEndpoint, endpoint)
 	}
 	fullURL := strings.TrimRight(baseURL, "/") + endpoint
 
@@ -304,9 +468,11 @@ func (c *Client) doRaw(ctx context.Context, method, endpoint string, body interf
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	if c.userAgent != "" {
-		req.Header.Set("User-Agent", c.userAgent)
+	userAgent := c.userAgent
+	if userAgent == "" {
+		userAgent = DefaultUserAgent
 	}
+	req.Header.Set("User-Agent", userAgent)
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
@@ -329,13 +495,14 @@ func (c *Client) doRaw(ctx context.Context, method, endpoint string, body interf
 	// A redirect that was not followed arrives here as a 3xx response. It is
 	// an error like any other unexpected status, never a result.
 	if resp.StatusCode >= 300 {
-		return nil, newAPIError(resp.StatusCode, respBody)
+		return nil, newAPIError(resp.StatusCode, respBody, resp.Header)
 	}
 
 	return &rawResponse{
 		Body:        respBody,
 		ContentType: resp.Header.Get("Content-Type"),
 		Filename:    filenameFromContentDisposition(resp.Header.Get("Content-Disposition")),
+		Header:      resp.Header,
 	}, nil
 }
 
@@ -345,7 +512,7 @@ func (c *Client) doRaw(ctx context.Context, method, endpoint string, body interf
 func (c *Client) httpClient() *http.Client {
 	base := c.Client
 	if base == nil {
-		base = http.DefaultClient
+		base = defaultHTTPClient
 	}
 	if base.CheckRedirect != nil {
 		return base
@@ -377,6 +544,7 @@ func (c *Client) doJSON(ctx context.Context, method, endpoint string, body, out 
 			Message:    env.Message,
 			Detail:     env.Error,
 			Body:       res.Body,
+			Header:     res.Header,
 		}
 	}
 
@@ -390,8 +558,8 @@ func (c *Client) doJSON(ctx context.Context, method, endpoint string, body, out 
 	return nil
 }
 
-func newAPIError(status int, body []byte) *APIError {
-	apiErr := &APIError{StatusCode: status, Body: body}
+func newAPIError(status int, body []byte, header http.Header) *APIError {
+	apiErr := &APIError{StatusCode: status, Body: body, Header: header}
 	var env envelope
 	if err := json.Unmarshal(body, &env); err == nil {
 		apiErr.Code = env.Code
@@ -401,17 +569,29 @@ func newAPIError(status int, body []byte) *APIError {
 	return apiErr
 }
 
+// filenameFromContentDisposition returns the file name a Content-Disposition
+// header suggests, reduced to its last path element. A name that is empty, a
+// directory reference or contains a control character comes back as "", so
+// the result can be used as a file name without further checks.
 func filenameFromContentDisposition(cd string) string {
 	if cd == "" {
 		return ""
 	}
-	for _, part := range strings.Split(cd, ";") {
-		part = strings.TrimSpace(part)
-		if name, ok := strings.CutPrefix(part, "filename="); ok {
-			return strings.Trim(name, `"`)
+	_, params, err := mime.ParseMediaType(cd)
+	if err != nil {
+		return ""
+	}
+	name := path.Base(strings.ReplaceAll(params["filename"], `\`, "/"))
+	switch name {
+	case "", ".", "..", "/":
+		return ""
+	}
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f {
+			return ""
 		}
 	}
-	return ""
+	return name
 }
 
 // pathSegment escapes a value for safe interpolation into a URL path.

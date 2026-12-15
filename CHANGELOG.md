@@ -4,6 +4,61 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-15
+
+### Changed (read this before upgrading)
+
+- **A locked account is its own denial.** HTTP 403 with
+  `CodeCustomerAccountLocked` (21001) used to classify as `DenialPermission`,
+  so `IsPermissionDenied` was true and the advice was to grant a permission. It
+  is now `DenialAccountLocked`: `IsPermissionDenied` is false, `IsPermanent`
+  stays true.
+- **The quota codes decide a quota denial whatever the status.** The daily
+  budget of certificate orders (16011) arrives as HTTP 500 and was
+  `DenialNone`; it is now `DenialQuota`.
+- `RequestContext` refuses an endpoint that does not start with `/`
+  (`ErrInvalidEndpoint`). Appended to the base URL as it was, `@other.example/x`
+  turned the host of the request into `other.example`.
+- A `Client` built without `NewClient` and without an HTTP client of its own
+  uses a client with the 60 second timeout instead of `http.DefaultClient`,
+  and sends the default User-Agent.
+- `TLSCertificateDownload.Filename` is reduced to a plain file name; a name
+  with a path, a directory reference or a control character becomes empty.
+
+### Added
+
+- `IsRetryable` reports whether a failure is transient: no answer, a 429 that
+  is not a daily budget, an HTTP 500, 502, 503 or 504 that is not a
+  Domain-Guardian block. Every 4xx is final.
+- `APIError.Header`, `APIError.RetryAfter` and `RetryAfter`: the API sends
+  `Retry-After` with the 429 of its throttle on failed sign-ins.
+- `ZoneRecord` carries the SRV (`Weight`, `Port`) and TLSA (`Usage`,
+  `Selector`, `MatchingType`) fields. `GetDNSZoneByDomain` dropped them.
+- `TokenInfo.TokenKind` and `TokenInfo.Audience`, with `TokenKindAPIKey` and
+  `TokenKindOAuth`.
+- Error codes of API version 1.12.0: 16008 to 16011, 18008 to 18014, 20001 to
+  20004, 21001, 22001 and 22002.
+- Printing a `Client` with the `fmt` verbs shows the API key only as its last
+  four characters.
+- A contract test holds the client against a copy of the OpenAPI
+  specification in `testdata/`.
+
+### Fixed
+
+- Documentation: names in responses are fully qualified, the zone apex
+  included (`example.com.`, not `@`); what `PatchRecord` can and cannot
+  change; the 99 day limit of certificate orders from 15 February 2027 and of
+  reissues from 1 March 2027; renewal against reissue; discarding staged
+  orders; product prices without SAN and wildcard surcharges; the nameserver
+  budgets; operations the client does not cover yet.
+- The README retry loop repeated 4xx refusals and suggested repeating
+  certificate orders; it now uses `IsRetryable` and warns about operations
+  that must not be repeated blindly.
+
+### Deprecated
+
+- `TokenInfo.HasPermission`. Use `Permits`, which is aware of scopes.
+
 ## [0.4.0] - 2026-12-15
 
 ### Security
@@ -39,7 +94,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Covers the full v1 API and reworks the transport. The client previously
 implemented 5 of the API's 39 operations.
 
-### Changed — read this before upgrading
+### Changed (read this before upgrading)
 
 - **Failed requests return `*APIError`** instead of a bare
   `request failed with status code N`. The error now carries the HTTP status,
@@ -66,7 +121,7 @@ implemented 5 of the API's 39 operations.
 - Denial classification: `DenialOf`, `IsPermissionDenied`,
   `IsDomainGuardianBlocked`, `IsPermanent`, `MissingPermission`,
   `DeniedOperation` and `(*APIError).Reason`. The API refuses a call in six
-  ways an HTTP status cannot tell apart — notably, a Domain-Guardian block
+  ways an HTTP status cannot tell apart, notably a Domain-Guardian block
   arrives as HTTP 500 with the same error code as a genuinely retryable fault.
 - RBAC-aware key metadata: `TokenInfo.Kind` (legacy / RBAC / capability-scoped),
   `Permits`, `IsLegacy`, `IsScopeLimited`, `ScopeName`, `ParseTokenInfo` and the
@@ -104,10 +159,11 @@ Still working, now delegating to the context-aware methods:
   tests read their configuration from the environment, so consumers no longer
   inherit the dependency.
 
-## [0.1.1] - 2024
+## [0.1.1] - 2024-11-04
 
 Initial published client: resource-record create, read, update and delete.
 
+[0.5.0]: https://github.com/regfish/regfish-dnsapi-go/releases/tag/v0.5.0
 [0.4.0]: https://github.com/regfish/regfish-dnsapi-go/releases/tag/v0.4.0
 [0.3.0]: https://github.com/regfish/regfish-dnsapi-go/releases/tag/v0.3.0
 [0.2.0]: https://github.com/regfish/regfish-dnsapi-go/releases/tag/v0.2.0

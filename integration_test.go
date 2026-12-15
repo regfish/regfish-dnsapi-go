@@ -41,7 +41,7 @@ func integrationClient(t *testing.T) (*Client, string) {
 
 // requirePermission skips the calling test unless the key can be expected to
 // hold the permission. A capability-scoped credential reports Undetermined for
-// everything, so it skips every permission-gated test — which is the honest
+// everything, so it skips every permission-gated test, which is the honest
 // outcome, since it may call almost nothing.
 func requirePermission(t *testing.T, client *Client, permission string) {
 	t.Helper()
@@ -78,7 +78,7 @@ func TestIntegrationTokenInfo(t *testing.T) {
 }
 
 // A denial from the live API must classify the way the unit tests assert
-// against transcribed fixtures — this is the only check that the fixtures still
+// against transcribed fixtures; this is the only check that the fixtures still
 // match the deployed server.
 func TestIntegrationDenialClassification(t *testing.T) {
 	client, _ := integrationClient(t)
@@ -114,7 +114,7 @@ func TestIntegrationDenialClassification(t *testing.T) {
 		}
 		return
 	}
-	t.Skip("this key holds every probed permission — cannot provoke a denial")
+	t.Skip("this key holds every probed permission; cannot provoke a denial")
 }
 
 func TestIntegrationRecordLifecycle(t *testing.T) {

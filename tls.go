@@ -116,7 +116,7 @@ type TLSCertificate struct {
 	RevocationPendingScope string                      `json:"revocation_pending_scope,omitempty"`
 	ReissueSupported       bool                        `json:"reissue_supported,omitempty"`
 	// ValidityDays is the purchased base order validity. On provider-linked
-	// renewals the issued lifetime can be longer — ValidFrom and ValidUntil
+	// renewals the issued lifetime can be longer; ValidFrom and ValidUntil
 	// are authoritative.
 	ValidityDays            int            `json:"validity_days,omitempty"`
 	RenewalBonusDays        int            `json:"renewal_bonus_days,omitempty"`
@@ -142,11 +142,15 @@ type TLSProductSpecs struct {
 	ApexOnWC     bool `json:"apex_on_wc"`
 	WCSupport    bool `json:"wc_support"`
 	SANWCSupport bool `json:"san_wc_support"`
+	// MaxSANs is 0 when the product sets no limit of its own.
 	MaxSANs      int  `json:"max_sans"`
 	MalwareCheck bool `json:"malware_check"`
 }
 
-// TLSProductPrice is the account-specific price of a certificate product.
+// TLSProductPrice is the account-specific base price of a certificate product,
+// per year and per day of validity. It does not include the surcharges for
+// additional names (SANs) or for wildcards, so it is not the price of an order
+// that carries them. Orders through the API are billed by the day.
 type TLSProductPrice struct {
 	Yearly float64 `json:"yearly"`
 	Daily  float64 `json:"daily"`
@@ -204,10 +208,16 @@ type TLSCertificateRequest struct {
 	// OrgID references a TLS organization for OV and EV orders.
 	OrgID string `json:"org_id,omitempty"`
 	// RenewalOfCertificateID submits the order as a provider-linked renewal of
-	// the referenced certificate.
+	// the referenced certificate. A renewal is a new, billed order, and the CA
+	// credits only part of the remaining validity. To replace a certificate
+	// within its order (new key, same names), use ReissueCertificate, which is
+	// free.
 	RenewalOfCertificateID string `json:"renewal_of_certificate_id,omitempty"`
-	// ValidityDays is the purchased base order validity, 1–199. Zero leaves
-	// the choice to the API (199).
+	// ValidityDays is the purchased base order validity in days. Zero leaves
+	// the choice to the API, which uses the current maximum. Up to and
+	// including 14 February 2027 the maximum is 199; from 15 February 2027 on
+	// it is 99 and larger values are rejected, because public certificates
+	// may be valid for at most 99 days from 1 March 2027.
 	ValidityDays int `json:"validity_days,omitempty"`
 }
 
@@ -244,7 +254,8 @@ type TLSCertificateReissueRequest struct {
 	DCVMethod string   `json:"dcv_method"`
 	Comments  string   `json:"comments,omitempty"`
 	// ValidityDays optionally requests a shorter replacement lifetime. The CA
-	// honors it only for eligible multi-year plan orders.
+	// honors it only for eligible multi-year plan orders, and from 1 March
+	// 2027 on not beyond 99 days.
 	ValidityDays int `json:"validity_days,omitempty"`
 }
 
@@ -307,10 +318,16 @@ func (c *Client) ListCertificates(ctx context.Context) ([]TLSCertificate, error)
 }
 
 // CreateCertificate creates a new TLS certificate order or renews an existing
-// certificate.
+// certificate. The order is placed with the CA and billed at once.
 //
 // OV and EV style products can answer with ActionRequired set, in which case
 // the order has to be completed with CompleteCertificate.
+//
+// The API offers no idempotency key. Never repeat a CreateCertificate whose
+// answer was lost (a timeout, a reset connection, an HTTP 5xx): the order may
+// exist, and a second call places and bills a second one. An HTTP 502 with
+// CodeTLSCertificateProviderError can also follow an order that was created.
+// Look for the order with ListCertificates before trying again.
 func (c *Client) CreateCertificate(ctx context.Context, req TLSCertificateRequest) (TLSCertificate, error) {
 	var out TLSCertificate
 	err := c.doJSON(ctx, "POST", "/tls/certificate", req, &out)
@@ -335,9 +352,11 @@ func (c *Client) CompleteCertificate(ctx context.Context, certificateID, orgID s
 	return out, err
 }
 
-// CancelCertificate cancels a pending TLS certificate order. Use
-// CancelIssuedCertificateOrder when an already issued order should be revoked
-// in full. req may be nil.
+// CancelCertificate cancels a pending TLS certificate order. An order with
+// ActionRequired set, which has not reached the CA yet, is discarded without
+// a call to the CA and without cost; this is also the way to clear a staged
+// renewal that blocks a new one. Use CancelIssuedCertificateOrder when an
+// already issued order should be revoked in full. req may be nil.
 func (c *Client) CancelCertificate(ctx context.Context, certificateID string, req *TLSCertificateCancelRequest) (TLSCertificate, error) {
 	var out TLSCertificate
 	err := c.doJSON(ctx, "POST", "/tls/certificate/"+pathSegment(certificateID)+"/cancel", bodyOrNil(req), &out)
@@ -352,8 +371,10 @@ func (c *Client) RevokeCertificate(ctx context.Context, certificateID string, re
 	return out, err
 }
 
-// CancelIssuedCertificateOrder cancels a not-yet-issued order, or revokes the
-// complete issued order within the first 7 days after ordering. A full
+// CancelIssuedCertificateOrder cancels a not-yet-issued order at the CA, or
+// revokes the complete issued order within the first 7 days after ordering.
+// It does not apply to an order with ActionRequired set, which never reached
+// the CA; discard that one with CancelCertificate. A full
 // revocation invalidates all certificate versions of that order and prevents
 // further reissues. req may be nil.
 func (c *Client) CancelIssuedCertificateOrder(ctx context.Context, certificateID string, req *TLSCertificateOrderCancelRequest) (TLSCertificate, error) {
@@ -371,7 +392,9 @@ func (c *Client) ReissueCertificate(ctx context.Context, certificateID string, r
 }
 
 // DownloadCertificate downloads an issued certificate. format is
-// TLSDownloadFormatPEM or TLSDownloadFormatZIP.
+// TLSDownloadFormatPEM (the certificate followed by its intermediates, without
+// the root) or TLSDownloadFormatZIP. The Filename of the result is reduced to
+// a plain file name and may be empty.
 func (c *Client) DownloadCertificate(ctx context.Context, certificateID, format string) (TLSCertificateDownload, error) {
 	res, err := c.doRaw(ctx, "GET", "/tls/certificate/"+pathSegment(certificateID)+"/download/"+pathSegment(format), nil, nil)
 	if err != nil {

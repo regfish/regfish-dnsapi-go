@@ -1,9 +1,16 @@
 // Command resilient-writer shows the retry loop a long-running process needs.
 //
-// The trap it avoids: the API reports a Domain-Guardian block as HTTP 500 on
-// the DNS record endpoints, with the same error code as a genuinely retryable
-// fault. A plain retry-on-5xx loop hammers a decision that cannot succeed until
-// a human confirms the change in the regfish dash.
+// It avoids three traps. The API reports a Domain-Guardian block as HTTP 500
+// on the DNS record endpoints, with the same error code as a genuinely
+// retryable fault, so a plain retry-on-5xx loop hammers a decision that cannot
+// succeed until a human confirms the change in the regfish dash. A 4xx is a
+// decision about the request and never changes on its own. And a create whose
+// answer was lost may have taken effect: repeated, it fails as a duplicate of
+// the record the first attempt made.
+//
+// IsRetryable covers the first two. The third is specific to the operation,
+// so the loop below handles it for AddRecord. Never put CreateCertificate in
+// such a loop: a repeated order is placed and billed again.
 //
 //	RF_API_KEY=... RF_TEST_DOMAIN=example.com go run ./examples/resilient-writer
 package main
@@ -14,6 +21,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"strings"
 	"time"
 
 	regfishapi "github.com/regfish/regfish-dnsapi-go"
@@ -38,9 +46,7 @@ func main() {
 		TTL:  60,
 	}
 
-	created, err := withRetry(ctx, func() (regfishapi.Record, error) {
-		return client.AddRecord(ctx, record)
-	})
+	created, err := addWithRetry(ctx, client, domain, record)
 	if err != nil {
 		explain(err)
 		os.Exit(1)
@@ -52,23 +58,32 @@ func main() {
 	}
 }
 
-func withRetry(ctx context.Context, call func() (regfishapi.Record, error)) (regfishapi.Record, error) {
+func addWithRetry(ctx context.Context, client *regfishapi.Client, domain string, record regfishapi.Record) (regfishapi.Record, error) {
 	var err error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
-		var record regfishapi.Record
-		record, err = call()
+		var created regfishapi.Record
+		created, err = client.AddRecord(ctx, record)
 		if err == nil {
-			return record, nil
+			return created, nil
 		}
 
-		// IsPermanent is one-directional: true means no retry can clear it,
-		// false only means "not known to be permanent". Cap the attempts either
-		// way — several policy refusals are permanent but indistinguishable.
-		if regfishapi.IsPermanent(err) {
+		// A duplicate after a retry means an earlier attempt succeeded and
+		// only its answer was lost. Look the record up instead of failing.
+		if attempt > 0 && regfishapi.ErrorCode(err) == regfishapi.CodeResourceRecordAlreadyExists {
+			return findRecord(ctx, client, domain, record)
+		}
+
+		// IsRetryable is true only for failures a repetition can clear: no
+		// answer, a short-term rate limit, a 5xx that is no Domain-Guardian
+		// block. Everything else is final.
+		if !regfishapi.IsRetryable(err) {
 			return regfishapi.Record{}, err
 		}
 
 		backoff := time.Duration(1<<attempt) * time.Second
+		if wait, ok := regfishapi.RetryAfter(err); ok {
+			backoff = wait
+		}
 		log.Printf("attempt %d failed, retrying in %s: %v", attempt+1, backoff, err)
 		select {
 		case <-ctx.Done():
@@ -77,6 +92,21 @@ func withRetry(ctx context.Context, call func() (regfishapi.Record, error)) (reg
 		}
 	}
 	return regfishapi.Record{}, err
+}
+
+// findRecord returns the record of the zone that has the name, type and value
+// of want.
+func findRecord(ctx context.Context, client *regfishapi.Client, domain string, want regfishapi.Record) (regfishapi.Record, error) {
+	records, err := client.ListRecordsByDomain(ctx, domain)
+	if err != nil {
+		return regfishapi.Record{}, err
+	}
+	for _, record := range records {
+		if strings.EqualFold(record.Name, want.Name) && record.Type == want.Type && record.Data == want.Data {
+			return record, nil
+		}
+	}
+	return regfishapi.Record{}, fmt.Errorf("record %s %s reported as existing, but not found", want.Name, want.Type)
 }
 
 // explain turns a refusal into the action a human has to take.
@@ -92,11 +122,13 @@ func explain(err error) {
 		log.Printf("this is a scope-bound platform credential, not a customer key: %v", err)
 	case regfishapi.DenialUnmappedOperation:
 		operation, _ := regfishapi.DeniedOperation(err)
-		log.Printf("regfish has no permission mapping for %q — report it", operation)
+		log.Printf("regfish has no permission mapping for %q; report it", operation)
 	case regfishapi.DenialGuardian:
 		log.Printf("the Domain-Guardian blocked this; confirm it in the dash or exempt this key")
 	case regfishapi.DenialQuota:
 		log.Printf("a rate limit or daily budget is exhausted: %v", err)
+	case regfishapi.DenialAccountLocked:
+		log.Printf("the regfish account is locked for changes; contact regfish support")
 	case regfishapi.DenialUnauthenticated:
 		log.Printf("the API key was not accepted")
 	default:

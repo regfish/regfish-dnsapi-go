@@ -32,12 +32,12 @@ func main() {
 	})
 	if err != nil {
 		// The API distinguishes a duplicate from a zone constraint violation,
-		// and both from a policy refusal — so branch on the code, not the text.
+		// and both from a policy refusal, so branch on the code, not the text.
 		switch {
 		case regfishapi.ErrorCode(err) == regfishapi.CodeResourceRecordAlreadyExists:
 			log.Fatal("that record already exists")
 		case regfishapi.IsDomainGuardianBlocked(err):
-			log.Fatal("the Domain-Guardian blocked this — confirm it in the dash")
+			log.Fatal("the Domain-Guardian blocked this; confirm it in the dash")
 		default:
 			log.Fatalf("create failed: %v", err)
 		}

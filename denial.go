@@ -12,14 +12,17 @@ import (
 // 403 templates are character-identical apart from their leading noun phrase,
 // so a loosely anchored pattern would cross-match them.
 const (
-	guardianPrefix         = "Blocked by Domain Guardian"                 // records.ts:178, dnssec.ts:130
-	lacksPermissionPrefix  = "API key lacks permission '"                 // routes.ts:119
-	acmeNotPermittedPrefix = "ACME credential is not permitted to call '" // routes.ts:105
-	keyNotPermittedPrefix  = "API key is not permitted to call '"         // routes.ts:120
-	// acme.ts refuses a capability overstep with codes.ResourceRecordNotAllowed,
-	// the same code an ordinary CNAME-at-apex validation error uses. This prefix
-	// is what separates the two.
-	acmeCapabilityPrefix = "ACME credential may only " // acme.ts:164, 184, 252, 278, 292
+	// The Domain-Guardian block of the DNS record and DNSSEC endpoints, which
+	// carries CodeFailed rather than CodeDomainGuardBlocked.
+	guardianPrefix = "Blocked by Domain Guardian"
+	// The three HTTP 403 refusals of the authorization layer.
+	lacksPermissionPrefix  = "API key lacks permission '"
+	acmeNotPermittedPrefix = "ACME credential is not permitted to call '"
+	keyNotPermittedPrefix  = "API key is not permitted to call '"
+	// An ACME credential that oversteps its capability is refused with
+	// CodeResourceRecordNotAllowed, the same code an ordinary CNAME validation
+	// error uses. This prefix is what separates the two.
+	acmeCapabilityPrefix = "ACME credential may only "
 )
 
 // Denial classifies why the API refused a request.
@@ -34,7 +37,7 @@ type Denial int
 const (
 	// DenialNone means err is not a recognised authorization failure. It is
 	// also returned for errors that are not *APIError and for denial shapes
-	// this version does not know about — never read it as "the request was
+	// this version does not know about. Never read it as "the request was
 	// permitted".
 	DenialNone Denial = iota
 	// DenialUnauthenticated is HTTP 401: the key was absent, malformed,
@@ -56,17 +59,30 @@ const (
 	// permanent until a human confirms the change in the regfish dash or
 	// exempts this API key there.
 	DenialGuardian
-	// DenialQuota means a rate limit or daily budget was exhausted. The API
-	// sends no Retry-After header, and the budgets reset on the UTC calendar
-	// day.
-	//
-	// Only the nameserver-change and auth-code budgets reach a client this way.
-	// The ACME limiter also answers 429, but 429 is not among the documented
-	// responses of the record endpoints, so the API's response validator
-	// replaces it with a generic server error before it leaves the building —
-	// see the note on IsDomainGuardianBlocked.
+	// DenialQuota means a rate limit or budget was exhausted. The daily
+	// budgets (nameserver changes, auth codes, certificate orders) reset on
+	// the UTC calendar day; the throttle on failed sign-ins names its wait in
+	// a Retry-After header (see RetryAfter); the ACME limiter counts per
+	// minute and per day.
 	DenialQuota
+	// DenialAccountLocked means the account is locked (CodeCustomerAccountLocked):
+	// write requests are refused, reads still work. No key and no permission
+	// helps; only regfish support can lift the lock.
+	DenialAccountLocked
 )
+
+// quotaCodes are the codes of the budgets and limiters. They decide a quota
+// denial whatever the status, because the certificate-order budget arrives
+// as HTTP 500 in API version 1.12.0.
+var quotaCodes = map[int]bool{
+	CodeNameserverRateLimited:         true,
+	CodeAuthinfoRateLimited:           true,
+	CodeDomainAvailabilityRateLimited: true,
+	CodeDNSReturnRateLimited:          true,
+	CodeAssistantRateLimited:          true,
+	CodeOrderPrepareRateLimited:       true,
+	CodeTLSCertificateRateLimited:     true,
+}
 
 // String implements fmt.Stringer.
 func (d Denial) String() string {
@@ -83,6 +99,8 @@ func (d Denial) String() string {
 		return "domain-guardian"
 	case DenialQuota:
 		return "quota"
+	case DenialAccountLocked:
+		return "account-locked"
 	default:
 		return "none"
 	}
@@ -105,6 +123,15 @@ func DenialOf(err error) Denial {
 		strings.HasPrefix(e.Detail, guardianPrefix) ||
 		strings.HasPrefix(e.Message, guardianPrefix) {
 		return DenialGuardian
+	}
+
+	// The account lock has a code of its own and must not read as a missing
+	// permission, which every other 403 falls back to below.
+	if e.Code == CodeCustomerAccountLocked {
+		return DenialAccountLocked
+	}
+	if quotaCodes[e.Code] {
+		return DenialQuota
 	}
 
 	// A scope-bound credential overstepping its capability is refused by
@@ -143,8 +170,8 @@ func DenialOf(err error) Denial {
 // credential is allowed to do: a missing permission, a scope-bound credential,
 // or an operation the server has not mapped.
 //
-// It is false for a Domain-Guardian block, which has a different remedy — see
-// IsDomainGuardianBlocked — and false for HTTP 401, which means the key was not
+// It is false for a Domain-Guardian block, which has a different remedy (see
+// IsDomainGuardianBlocked), and false for HTTP 401, which means the key was not
 // accepted at all. Use DenialOf when the three sub-cases need different
 // handling.
 func IsPermissionDenied(err error) bool {
@@ -164,18 +191,15 @@ func IsPermissionDenied(err error) bool {
 // CodeDomainGuardBlocked on the domain endpoints, but HTTP 500 with CodeFailed
 // on the DNS record endpoints, where status and code alone cannot tell it from
 // a genuine server fault. Callers that retry on 5xx must check this first, or
-// they will retry a decision that can never succeed.
+// they will retry a decision that can never succeed. IsRetryable does.
 //
-// One case is beyond reach: the guardian block on PUT /dns/{domain}/dnssec is
-// also served as HTTP 500, but 500 is not among that operation's documented
-// responses, so the API's own response validator discards the body and sends a
-// generic server error instead. Nothing in the response survives to identify
-// it, here or in any other client. Both this and the ACME quota gap are
-// server-side defects (see docs/API-REVIEW-2026-08-01.md, finding H4) rather
-// than limits of this classification.
+// One case is beyond reach: on PUT and on cancel of /dns/{domain}/dnssec the
+// guardian block is also HTTP 500, which those operations do not document, so
+// the API replaces the body with a generic server error. Nothing in the
+// response identifies it, here or in any other client.
 func IsDomainGuardianBlocked(err error) bool { return DenialOf(err) == DenialGuardian }
 
-// IsPermanent reports whether err is a denial that no retry can clear —
+// IsPermanent reports whether err is a denial that no retry can clear:
 // authentication, permission, scope, an unmapped operation or a
 // Domain-Guardian block. A quota denial is not permanent: it clears when the
 // window or the calendar day rolls over.
@@ -198,7 +222,7 @@ func IsPermanent(err error) bool {
 // request, e.g. "dns:write", and reports whether the denial named one at all.
 //
 // Only the missing-permission denial carries a permission; scope and
-// unmapped-operation denials name an operation instead — see DeniedOperation.
+// unmapped-operation denials name an operation instead; see DeniedOperation.
 //
 // The value comes from the response, so it is always current: the library keeps
 // no local operation-to-permission table.
@@ -242,8 +266,8 @@ func quotedAfter(s, prefix string) (string, bool) {
 // code prefix that Error adds.
 //
 // The API puts the text in "message" on some endpoints and in "error" on
-// others — the same Domain-Guardian block uses "message" on the domain
-// endpoints and "error" on the record and DNSSEC endpoints — so Reason reads
+// others (the same Domain-Guardian block uses "message" on the domain
+// endpoints and "error" on the record and DNSSEC endpoints), so Reason reads
 // both.
 //
 // When both are set, "error" comes first: the one response that populates both

@@ -20,9 +20,10 @@ const (
 
 // Record represents a DNS record with common fields.
 //
-// Name accepts a fully qualified name ("www.example.com."), a bare subdomain
-// ("www") or "@" for the zone apex. Responses return the apex as "@" and all
-// other names fully qualified.
+// Name is fully qualified and ends with a period ("www.example.com.", the
+// apex as "example.com."). AddRecord and PatchRecord require that form, because
+// the API finds the zone from the name. Responses return every name in it, the
+// apex included.
 //
 // Priority is required for MX records; Flags and Tag are required for CAA
 // records. SRV records require Priority, Weight and Port, with Data holding
@@ -124,7 +125,12 @@ func (c *Client) GetRecordByRRID(ctx context.Context, rrid int) (Record, error) 
 }
 
 // AddRecord creates a new DNS record. The zone is detected automatically from
-// the record's Name, which must be fully qualified for this endpoint.
+// the record's Name, which must be fully qualified and end with a period.
+//
+// A create is not idempotent for customer keys. If the answer was lost (a
+// timeout, a reset connection, an HTTP 502 or 504 from a proxy), the record may
+// exist: a repeated AddRecord then fails with CodeResourceRecordAlreadyExists,
+// which after a retry means the first attempt succeeded.
 //
 // With an ordinary customer key, re-creating an existing record fails with
 // CodeResourceRecordAlreadyExists. With a capability-scoped ACME credential the
@@ -133,17 +139,24 @@ func (c *Client) GetRecordByRRID(ctx context.Context, rrid int) (Record, error) 
 //
 // That difference is the only recovery path an ACME integration has. Such a
 // credential may not call any read operation, so a solver that loses the rrid
-// of a challenge record — a process restart between publish and cleanup —
+// of a challenge record (a process restart between publish and cleanup)
 // cannot look it up. Re-posting the identical name and value returns the record
 // with its ID so it can then be deleted.
 func (c *Client) AddRecord(ctx context.Context, record Record) (Record, error) {
 	return c.doRecord(ctx, "POST", "/dns/rr", record.payload())
 }
 
-// PatchRecord updates a DNS record identified by its name and type — and, for
-// every type except A and AAAA, its current data. Use PatchRecordByRRID to
-// change a record's name or type, or when several records share the same
-// name/type combination: this endpoint requires a unique match.
+// PatchRecord updates a DNS record identified by its name and type and, for
+// every type except A and AAAA, its current data. For those types the data is
+// part of the match (for SRV, CAA and TLSA every field is), so PatchRecord can
+// change the TTL and the annotation, the priority of an MX and the address of
+// an A or AAAA record, but not the value of any other type. Use
+// PatchRecordByRRID for that, to change a name or a type, or when several
+// records share the same name and type: this endpoint requires a unique match
+// and answers CodeResourceRecordNotFound (HTTP 404) when it finds none or more
+// than one.
+//
+// Both patch methods turn a record regfish manages (Auto) into a manual one.
 func (c *Client) PatchRecord(ctx context.Context, record Record) (Record, error) {
 	return c.doRecord(ctx, "PATCH", "/dns/rr", record.payload())
 }
