@@ -127,21 +127,10 @@ func (c *Client) GetRecordByRRID(ctx context.Context, rrid int) (Record, error) 
 // AddRecord creates a new DNS record. The zone is detected automatically from
 // the record's Name, which must be fully qualified and end with a period.
 //
-// A create is not idempotent for customer keys. If the answer was lost (a
+// A create is not idempotent. If the answer was lost (a
 // timeout, a reset connection, an HTTP 502 or 504 from a proxy), the record may
 // exist: a repeated AddRecord then fails with CodeResourceRecordAlreadyExists,
 // which after a retry means the first attempt succeeded.
-//
-// With an ordinary customer key, re-creating an existing record fails with
-// CodeResourceRecordAlreadyExists. With a capability-scoped ACME credential the
-// same call is idempotent: an identical _acme-challenge TXT record that is
-// already present is returned as a success, with its existing ID.
-//
-// That difference is the only recovery path an ACME integration has. Such a
-// credential may not call any read operation, so a solver that loses the rrid
-// of a challenge record (a process restart between publish and cleanup)
-// cannot look it up. Re-posting the identical name and value returns the record
-// with its ID so it can then be deleted.
 func (c *Client) AddRecord(ctx context.Context, record Record) (Record, error) {
 	return c.doRecord(ctx, "POST", "/dns/rr", record.payload())
 }

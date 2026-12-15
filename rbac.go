@@ -5,10 +5,9 @@ import (
 	"strings"
 )
 
-// ScopeACMEDNSChallenge is the Scope of the platform credential regfish issues
-// for ACME DNS-01 challenges. The API restricts such a key to adding, patching
-// and deleting _acme-challenge TXT records and to GetTokenInfo, whatever
-// permissions it carries.
+// ScopeACMEDNSChallenge is a reserved value of TokenInfo.Scope.
+//
+// Deprecated: reserved, use TokenInfo.IsScopeLimited.
 const ScopeACMEDNSChallenge = "acme-dns-challenge"
 
 // KeyKind classifies how the API evaluates a key's authorization.
@@ -25,10 +24,9 @@ const (
 	// which is a valid state meaning "nothing beyond GetTokenInfo and the
 	// OpenAPI spec".
 	KeyKindRBAC
-	// KeyKindCapability is a scope-bound platform credential such as an ACME
-	// DNS-01 key. The API restricts it to a fixed set of operations regardless
-	// of its permission list, which is why such a key must never be read as a
-	// legacy full-access key.
+	// KeyKindCapability is reserved for keys with a scope. Such a key is
+	// restricted to a fixed set of operations regardless of its permission
+	// list, so it must never be read as a legacy full-access key.
 	KeyKindCapability
 )
 
@@ -48,8 +46,7 @@ func (k KeyKind) String() string {
 
 // Kind reports how the API evaluates this key.
 //
-// Scope wins over Permissions, mirroring the server, where the scope gate runs
-// before the RBAC gate. A capability-scoped key carries no permission list, so
+// Scope wins over Permissions: a capability-scoped key carries no permission list, so
 // testing Permissions first would read it as a legacy full-access key,
 // which is exactly backwards.
 func (t TokenInfo) Kind() KeyKind {
@@ -68,7 +65,7 @@ func (t TokenInfo) Kind() KeyKind {
 // IsLegacy reports whether the key predates RBAC and therefore has full access.
 func (t TokenInfo) IsLegacy() bool { return t.Kind() == KeyKindLegacy }
 
-// IsScopeLimited reports whether the key is a scope-bound platform credential,
+// IsScopeLimited reports whether the key carries a scope and is therefore
 // restricted by the API to a fixed set of operations whatever its permissions.
 func (t TokenInfo) IsScopeLimited() bool { return t.Kind() == KeyKindCapability }
 
@@ -118,8 +115,7 @@ func (d Decision) String() string {
 // permission it does hold yields DecisionUnknown rather than DecisionAllowed.
 //
 // A permission list is authoritative in the other direction whatever the key's
-// scope: the server runs its RBAC gate on every key that has a list, so a
-// permission the list omits will be refused. That is why an absent permission
+// scope: a permission the list omits will be refused. That is why an absent permission
 // reports DecisionDenied even for a scoped key.
 //
 // Permits is advisory. Treat DecisionDenied as "do not bother" and
@@ -237,8 +233,8 @@ func (t TokenInfo) CheckPermissions(permissions ...string) PermissionReport {
 			report.Missing = append(report.Missing, p)
 		default:
 			// A scope-bound credential or an unpopulated TokenInfo. Reporting
-			// these as missing would diagnose a perfectly good ACME credential
-			// as broken; reporting them as granted would hide a key that
+			// these as missing would diagnose a perfectly good key as
+			// broken; reporting them as granted would hide a key that
 			// cannot do the work.
 			report.Undetermined = append(report.Undetermined, p)
 		}

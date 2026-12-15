@@ -568,6 +568,23 @@ func TestAccountLockIsNotAMissingPermission(t *testing.T) {
 	assert.False(t, named)
 }
 
+// Blocked access refuses reads as well, and no permission lifts it.
+func TestAccessBlockedIsItsOwnDenial(t *testing.T) {
+	client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, `{"success":false,"code":21002,"error":"Access suspended. Please contact support.","message":"Access suspended. Please contact support."}`)
+	})
+
+	_, err := client.ListDNSZones(context.Background())
+	require.Error(t, err)
+	assert.Equal(t, CodeCustomerAccessBlocked, ErrorCode(err))
+	assert.Equal(t, DenialAccessBlocked, DenialOf(err))
+	assert.Equal(t, "access-blocked", DenialOf(err).String())
+	assert.False(t, IsPermissionDenied(err), "blocked access is no missing permission")
+	assert.True(t, IsPermanent(err))
+	assert.False(t, IsRetryable(err))
+}
+
 func TestQuotaCodeDecidesWhateverTheStatus(t *testing.T) {
 	client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
@@ -635,6 +652,7 @@ func TestIsRetryable(t *testing.T) {
 		{"already exists", http.StatusExpectationFailed, `{"success":false,"code":15003,"error":"Record already exists"}`, false},
 		{"missing permission", http.StatusForbidden, `{"success":false,"message":"API key lacks permission 'dns:write'."}`, false},
 		{"server fault", http.StatusInternalServerError, `{"success":false,"code":1,"error":"Could not save record"}`, true},
+		{"domain guardian, API 1.14.0", http.StatusForbidden, `{"success":false,"code":18002,"error":"Blocked by Domain Guardian: confirm in the dash."}`, false},
 		{"domain guardian", http.StatusInternalServerError, `{"success":false,"code":1,"error":"Blocked by Domain Guardian: confirm in the dash."}`, false},
 		{"bad gateway", http.StatusBadGateway, `<html>proxy</html>`, true},
 		{"unavailable", http.StatusServiceUnavailable, ``, true},

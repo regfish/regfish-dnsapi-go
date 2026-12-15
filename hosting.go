@@ -11,7 +11,7 @@ type HostingBackup struct {
 
 // HostingPackage is a web hosting package of the account.
 type HostingPackage struct {
-	// ID is the package id, which is also the system user group of the package.
+	// ID is the package id.
 	ID            string         `json:"id"`
 	WebhostID     int            `json:"webhost_id"`
 	Plan          string         `json:"plan"`

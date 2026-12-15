@@ -59,7 +59,10 @@ type DNSSECRecord struct {
 
 // DNSSECCapabilities reports what the registry of a domain supports.
 type DNSSECCapabilities struct {
-	Supported             bool     `json:"supported"`
+	Supported bool `json:"supported"`
+	// Provider is empty since API version 1.13.0.
+	//
+	// Deprecated: the API no longer sends it.
 	Provider              string   `json:"provider"`
 	ModeRegfishAvailable  bool     `json:"mode_regfish_available"`
 	ModeExternalAvailable bool     `json:"mode_external_available"`
@@ -78,8 +81,11 @@ type DNSSECJob struct {
 	// with strings.EqualFold.
 	Mode string `json:"mode"`
 	// Status is one of PENDING, RUNNING, WAITING, OK, ERROR or CANCELLED.
-	Status            string  `json:"status"`
-	Source            string  `json:"source"`
+	Status string `json:"status"`
+	Source string `json:"source"`
+	// RegistryName is nil since API version 1.13.0.
+	//
+	// Deprecated: the API no longer sends it.
 	RegistryName      *string `json:"registry_name"`
 	RegistryReference *string `json:"registry_reference"`
 	ErrorCode         *string `json:"error_code"`
@@ -104,24 +110,27 @@ type DNSSEC struct {
 	DesiredState string `json:"desired_state"`
 	// LiveState is the last state observed from the registry and delegation
 	// checks.
-	LiveState          string             `json:"live_state"`
-	Capabilities       DNSSECCapabilities `json:"capabilities"`
-	DesiredRecords     []DNSSECRecord     `json:"desired_records"`
-	LiveRecords        []DNSSECRecord     `json:"live_records"`
-	LastErrorCode      *string            `json:"last_error_code"`
-	LastError          *string            `json:"last_error"`
-	LastRegistryName   *string            `json:"last_registry_name"`
-	LastRegistryRef    *string            `json:"last_registry_reference"`
-	LastRegistryStatus *string            `json:"last_registry_status"`
-	LastVerifiedAt     *int64             `json:"last_verified_at"`
-	LastAppliedAt      *int64             `json:"last_applied_at"`
-	PendingJob         *DNSSECJob         `json:"pending_job"`
-	UsingRegfishNS     bool               `json:"using_regfish_nameservers"`
-	LegacyMode         bool               `json:"legacy_mode"`
-	ZoneSigned         bool               `json:"zone_signed"`
-	ZonePendingDisable bool               `json:"zone_pending_disable"`
-	ZonePropagatedAt   *int64             `json:"zone_propagated_at"`
-	Jobs               []DNSSECJob        `json:"jobs,omitempty"`
+	LiveState      string             `json:"live_state"`
+	Capabilities   DNSSECCapabilities `json:"capabilities"`
+	DesiredRecords []DNSSECRecord     `json:"desired_records"`
+	LiveRecords    []DNSSECRecord     `json:"live_records"`
+	LastErrorCode  *string            `json:"last_error_code"`
+	LastError      *string            `json:"last_error"`
+	// LastRegistryName is nil since API version 1.13.0.
+	//
+	// Deprecated: the API no longer sends it.
+	LastRegistryName   *string     `json:"last_registry_name"`
+	LastRegistryRef    *string     `json:"last_registry_reference"`
+	LastRegistryStatus *string     `json:"last_registry_status"`
+	LastVerifiedAt     *int64      `json:"last_verified_at"`
+	LastAppliedAt      *int64      `json:"last_applied_at"`
+	PendingJob         *DNSSECJob  `json:"pending_job"`
+	UsingRegfishNS     bool        `json:"using_regfish_nameservers"`
+	LegacyMode         bool        `json:"legacy_mode"`
+	ZoneSigned         bool        `json:"zone_signed"`
+	ZonePendingDisable bool        `json:"zone_pending_disable"`
+	ZonePropagatedAt   *int64      `json:"zone_propagated_at"`
+	Jobs               []DNSSECJob `json:"jobs,omitempty"`
 }
 
 // DNSSECRequest is the payload of PutDNSSECByDomain.
